@@ -1,0 +1,24 @@
+{
+	"mcpServers": {
+		"microsoft-mcp": {
+			"type": "http",
+			"url": "https://learn.microsoft.com/api/mcp"
+		},
+		"context7": {
+			"type": "http",
+			"url": "http://10.12.0.12:8000/mcp"
+		},
+		"sequential-thinking": {
+			"type": "http",
+			"url": "http://10.12.0.9:8804/mcp"
+		},
+		"math-mcp": {
+			"type": "http",
+			"url": "http://10.12.0.9:8803/mcp"
+		},
+		"web-mcp": {
+			"type": "http",
+			"url": "http://10.12.0.9:8806/mcp"
+		}
+	}
+}

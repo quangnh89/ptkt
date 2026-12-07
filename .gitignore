@@ -1,0 +1,27 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# ⭐ memory/ KHÔNG BAO GIỜ bị loại ở đây.
+#
+# AGENTS.md §3.1 và §6: bộ nhớ của project nằm TRONG repo để nó sống sót qua các
+# công cụ khác nhau, qua máy khác và qua một bản clone mới. Loại memory/ khỏi git
+# là xoá bỏ toàn bộ cơ chế đó.
+#
+# ⛔ Đừng thêm `memory/` vào file này. Cũng đừng thêm `*.md` hay `sessions/`.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Bí mật — AGENTS.md §5: .env bị loại, .env.example được commit
+.env
+.env.local
+*.key
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# OS và editor
+Thumbs.db
+.DS_Store

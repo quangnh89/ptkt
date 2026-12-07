@@ -1,0 +1,41 @@
+services:
+  timescale:
+    image: timescale/timescaledb:2.22.1-pg17
+    container_name: timescale
+    restart: unless-stopped
+    env_file:
+      - ./database/timescale.env
+#    ports:
+#      - "5432:5432"
+    volumes:
+      - ./database/timescale-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "sh -c 'pg_isready --username=stockadmin --dbname=stockdata'"]
+      interval: 5s
+      retries: 10
+      timeout: 5s
+    networks:
+      - tradenet
+
+
+  pgadmin:
+    image: dpage/pgadmin4:9.9.0
+    container_name: pgadmin
+    restart: unless-stopped
+    env_file:
+      - ./database/pgadmin.env
+    ports:
+      - "5050:80"
+    volumes:
+      # chown -R 5050:5050 database/pgadmin
+      - ./database/pgadmin:/var/lib/pgadmin
+    depends_on:
+      - timescale
+    networks:
+      - tradenet
+
+
+networks:
+  tradenet:
+    name: stock_screener_network
+    driver: bridge

@@ -1,0 +1,10 @@
+pandas_ta>=0.4.71b0
+numpy>=2.2.6
+vnstock>=3.2.6
+SQLAlchemy>=2.0.44
+python-dotenv>=1.2.1
+psycopg>=3.2.12
+psycopg-binary>=3.2.12
+PySocks>=1.7.1
+tqdm>=4.67.1
+requests>=2.32.5

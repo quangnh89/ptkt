@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ptkt"
+version = "0.1.0"
+description = "Market screener and position-sizing engine implementing the KT06 (Ichimoku) and KT07 (Volume Profile / Wyckoff / VSA / Order Flow) methods, with a Telegram front end."
+requires-python = ">=3.11,<3.13"
+
+dependencies = [
+    # Data
+    "pandas>=2.2",
+    "numpy>=1.26,<3",
+    "SQLAlchemy>=2.0.44",
+    "psycopg[binary]>=3.2.12",
+    "python-dotenv>=1.2.1",
+    # Sources
+    "ccxt>=4.4",
+    "requests>=2.32.5",
+    # CLI / UX
+    "typer>=0.15",
+    "rich>=13.9",
+    "tqdm>=4.67.1",
+]
+
+[project.optional-dependencies]
+# Deliberately NOT a core dependency, and deliberately not pinned to a version.
+#
+# `vnstock` was removed from PyPI (404 on both the Simple and JSON APIs) and every
+# sibling project — vnstock3, vnstock-data, vnstock-ezchart, vnstock-pipeline — is
+# marked `project-status: quarantined`, which per PEP 792 means PyPI considers the
+# project generally unsafe and serves none of its files. Measured 2026-12-07.
+#
+# So this extra cannot be installed from PyPI today. It exists to document the
+# dependency the original prototype used (materials/kt06/screener/requirements.txt),
+# not to be installed. Choosing a replacement VN data source is a decision for the
+# user; see the session log in memory/sessions/.
+vnstock = [
+    "vnstock",
+]
+bot = [
+    "python-telegram-bot>=21.9",
+    "APScheduler>=3.11",
+    "anthropic>=0.40",
+]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+ptkt = "ptkt.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["ptkt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "DTZ"]
+# DTZ is deliberately on: it flags naive datetime use, which this project forbids
+# because the VPS runs in UTC while the market calendar is Asia/Ho_Chi_Minh.
