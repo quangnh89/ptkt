@@ -35,9 +35,29 @@ Kế hoạch đầy đủ 11 mục nằm ở `C:\Users\quangnh14\.claude\plans\t
 
 ---
 
-## ❗`vnstock` không còn cài được từ PyPI — Phase 1 đang bị chặn
+## Nguồn OHLCV chứng khoán VN = **CafeF**. `vnstock` đã bị loại khỏi hệ thống
 
-🔬 **MEASURED** 2026-12-07 (`curl` lên Simple API và JSON API của PyPI):
+⭐ Sửa tại chỗ 2026-12-09: section này trước đây ghi "Phase 1 đang bị chặn". **Blocker đã được dỡ** — không phải bằng cách giải quyết `vnstock`, mà bằng cách không cần tới nó nữa.
+
+🔬 **MEASURED** 2026-12-09 (`curl` rồi mở zip bằng `zipfile`): CafeF phát hành **một file zip cho mỗi phiên, chứa toàn bộ thị trường**, ⛔ không cần đăng nhập, ⛔ không cần API key.
+
+```
+https://cafef1.mediacdn.vn/data/ami_data/<YYYYMMDD>/CafeF.SolieuGD.<DDMMYYYY>.zip
+header bắt buộc: referer: https://cafef.vn/
+```
+
+| Hạng mục | Số đo |
+|---|---|
+| Nội dung 1 zip | 3 file CSV: `CafeF.HSX.*`, `CafeF.HNX.*`, `CafeF.UPCOM.*` ⇒ **sàn lấy từ tên file**, không cần nguồn thứ hai |
+| Phiên 2026-12-08 | HSX 791 + HNX 181 + UPCOM 297 = **1.269 mã** trong **một** request |
+| Cột | `<Ticker>,<DTYYYYMMDD>,<Open>,<High>,<Low>,<Close>,<Volume>` — ⛔ **không có vốn hoá** |
+| Cuối tuần / nghỉ lễ | **404** `application/json` ⇒ "không có phiên", ⛔ **không phải lỗi** |
+
+❗**Lịch sử chỉ lùi tới 2022-01-13, ⛔ không phải 2010.** 🔬 **MEASURED** 2026-12-09 bằng dò nhị phân: `2022-01-13` trả 200 với 1.108 dòng, còn `2022-01-12`, `2022-01-11`, `2022-01-10`, `2022-01-07`, `2022-01-06` và mọi mốc cũ hơn đã thử (2021-06-09, 2020-06-09, 2020-01-02, 2019-06-11, 2018-06-11, 2016-06-09, 2015-01-02, 2010-01-04) đều trả **404**.
+
+⇒ CafeF cho **~5 năm** (~1.270 phiên), trong khi backtest tham chiếu của `bai7.md` chạy 808 mã trên **2010–2024**. Hệ quả: gate 250 nến của KT07 thừa sức đáp ứng, nhưng **backtest Phase 3 không tái lập được 15 năm**. Muốn sâu hơn phải lấy từ **FireAnt trên máy Windows**. Hằng số này sống ở `ptkt/data/sources/vn_cafef.py` → `EARLIEST_SESSION`, có test ghim lại.
+
+**Vì sao `vnstock` bị loại hẳn** (🔬 **MEASURED** 2026-12-07, `curl` lên PyPI):
 
 | Package | Simple API | `project-status` | JSON API |
 |---|---|---|---|
@@ -47,13 +67,45 @@ Kế hoạch đầy đủ 11 mục nằm ở `C:\Users\quangnh14\.claude\plans\t
 
 ✅ **WEB** (https://blog.pypi.org/posts/2025-08-14-project-status-markers/, mở 2026-12-07): theo PEP 792, `quarantined` nghĩa là PyPI coi project "generally unsafe for use, e.g. due to malware" và ⛔ không serve file nào của nó.
 
-Hệ quả:
+⇒ Vì CafeF phủ đúng phần việc đó, ⛔ **không cần** `vnstock`, ⛔ **không cần** `libraries/vnai-new/` (bản stub không-telemetry của `vnai` trong project cũ), và ⛔ **không phải** quyết định chuyện cài một package PyPI đã gắn cờ. `VN_DEFAULT_SOURCE=vnstock` giờ là **giá trị không hợp lệ**, có test ghim lại.
 
-- `materials/kt06/screener/requirements.txt:3` yêu cầu `vnstock>=3.2.6` → ⛔ **prototype không dựng lại được** từ PyPI.
-- `pyproject.toml` để `vnstock` thành extra **không pin version**, chỉ để **ghi lại** phụ thuộc của prototype, ⛔ không phải để cài.
-- ⛔ **Agent không tự cài nó từ GitHub.** Repo `https://github.com/thinh-vu/vnstock` vẫn trả 200 (🔬 **MEASURED** 2026-12-07) nên khả thi về kỹ thuật, nhưng ⚠️ **UNVERIFIED** vì sao PyPI gắn cờ — đây là quyết định của người dùng.
+⚠️ `tcbs-mcp` có trong cấu hình session nhưng **cần đăng nhập OAuth**, ⛔ không làm được trong session không tương tác. Không còn liên quan vì đã có CafeF.
 
-⭐ **Nguồn OHLCV chứng khoán VN là câu hỏi mở.** Bốn hướng đã nêu ở `memory/sessions/20261207-1500-system-design-bootstrap.md` mục Follow-up. Lưu ý: session này có server MCP `tcbs-mcp` trong cấu hình nhưng nó **cần đăng nhập OAuth**, ⛔ không làm được trong session không tương tác.
+---
+
+## Project cũ `materials/stock-screener` — bốn lỗi ⛔ không được port theo
+
+Khảo sát 2026-12-09. Project cũ có code chạy thật và **cài đủ 5 tín hiệu mua KT06** (`app/src/ichimoku.py:497-552`), nhưng mang bốn lỗi đúng-sai. ⚠️ `openspec/stock-screener-and-signal-oracle.md` của chính nó liệt kê 12 điểm nợ kỹ thuật mà **không** nêu hai lỗi đầu tiên dưới đây.
+
+| # | Lỗi | Bằng chứng | Vì sao chí tử |
+|---|---|---|---|
+| 1 | **Nghi vấn look-ahead 26 phiên ở Chikou** | `app/src/ichimoku.py:419` đổi tên `ICS_26`→`chikou_span`, rồi `:118-123`, `:531`, `:543` so `chikou_span` với `close` **cùng dòng** | Chikou Span là giá đóng cửa vẽ **lùi** 26 phiên. Nếu `ICS_26 = close.shift(-26)` thì mỗi dòng đang nhìn giá 26 phiên **tương lai** ⇒ `early`, `KM1`, `KJ1` và mọi chuỗi golden/silver đều sai, backtest lạc quan vô nghĩa. So sánh đúng: `close[t]` với `close[t-26]`, ghi tại dòng `t` |
+| 2 | **`fillna(0)` làm trần mây thành 0** | `app/src/ichimoku.py:427` | `close > kumo_top` thành `close > 0` = **luôn đúng** ⇒ `KM2`/`KJ2` nổ giả khi mây chưa tính được |
+| 3 | **Retention policy xoá dữ liệu > 300 ngày** | `models/timescaledb/ohlcv.py:76` và `.../signal.py:62`; comment `questdb/ohlcv.py:49` nói rõ "tối ưu cho 300 ngày" ⇒ **cố ý** | 300 ngày lịch ≈ 205 phiên — **thấp hơn** gate `MIN_BARS_DAILY=250` của chính hệ này |
+| 4 | **Bar ngày lưu lệch 7 giờ** | `cafef_reader.py:43` tạo `ts` với `utc=True` trong khi `ohlcv.py:32` ghi chú cột lưu "00:00:00+07:00" | Lệch ranh giới phiên, sai resample D→W, sai cả "nến mới nhất" |
+
+⚠️ Lỗi #1 vẫn **UNVERIFIED** ở phần "pandas_ta làm gì": 🔬 **MEASURED** 2026-12-09 cả ba nhánh `raw.githubusercontent.com/twopirllc/pandas-ta/{main,master,development}/.../ichimoku.py` trả **404**, và `www.pandas-ta.dev` ⛔ không phân giải DNS. ⇒ Thiết kế ⛔ **không phụ thuộc** vào câu trả lời: tự cài Ichimoku, và **test bất biến** (cắt dữ liệu ở `t` → giá trị tại `t` không đổi) chứng minh code mới đúng mà không cần biết `pandas_ta` làm gì.
+
+⭐ **Thứ đáng port**: `app/src/detect_patterns.py:7-51` (`is_support_test` — vectorised, ⛔ không look-ahead, là hạt nhân của KM2/KJ1/KJ2) và `app/signal_oracle/ai_tools.py:307-332` (sizing `floor(capital × 0.003 / (2×ATR))` → lô 100, đúng công thức unit KT06).
+
+---
+
+## QMV có API dùng được — ⛔ không còn là "nhập liệu tay"
+
+✅ **REPO** `materials/stock-screener/api-documentation.md` + `login-api-documentation.md` + client chạy được `app/src/fintech_login_fetch.py:14-67`:
+
+```
+POST https://fintech.qmvgroup.com/login       (form: UserName, Password, btnLogin)
+GET  https://fintech.qmvgroup.com/bbsym/GetChiSoTienVaoCoPhieu?id=<MÃ>&nDay=50
+```
+
+Trả về mỗi phiên một bản ghi (~150 trường): dòng tiền (`Tienvaomanh`, `Tienkhoe`, `TIENVAO_*`), chỉ số áp lực (`DSPI*`), thanh khoản (`VAL_20`), điểm tổng hợp (`TradingScore`), và ⭐ **cờ cấu trúc `Spring` / `Upthrust` / `DemandUp` / `SupplyUp`** — trùng trực tiếp với sự kiện Wyckoff nên dùng làm **đối chiếu độc lập** với `kt07/wyckoff.py`.
+
+⛔ **`TargetPrice1`, `TargetPrice2`, `StopLoss` là giá mục tiêu do QMV phát ra.** Hệ này ⛔ không phát ra price target, nên chúng chỉ nằm trong `qmv_bar.raw` (jsonb) để truy vết và ⛔ **không bao giờ** được nâng thành cột hay render vào tin nhắn. Có test ghim trong `tests/test_db.py`.
+
+⚠️ Chưa biết response có vốn hoá hay không — bảng trường của tài liệu ⛔ không nêu. Cần một request thật để kiểm (xem Follow-up).
+
+❗**`materials/stock-screener/login_api.txt` chứa capture đăng nhập thật** (`UserName=`, `Password=`, `ASP.NET_SessionId`), và `.env.debug.7z` là archive của các file env. 🔬 **MEASURED** 2026-12-09: cây đó **untracked** (`git ls-files` = 0 file) và `.gitignore` của project cũ ⛔ không loại `*.txt`/`*.7z` ⇒ một lệnh `git add -A` sẽ stage cả hai. Đã thêm hai dòng vào `.gitignore` của `ptkt` (dòng 24–25) và xác minh bằng `git check-ignore`. ⚠️ **Hai file vẫn nằm trên đĩa** — xoá chúng và **đổi mật khẩu QMV** là quyết định của người.
 
 ---
 
@@ -89,7 +141,7 @@ Câu bắt buộc ở cuối **mọi** tin nhắn (`SKILL.md:28`), và nó phả
 Bảng đầy đủ kèm số dòng: `docs/methodology-mapping.md` §7. Ba điểm hay gây lỗi nhất:
 
 1. **Chu kỳ ATR**: `bai8.md:332` ghi 14, `bai6.md:762` ghi 20, prototype dùng 20 → hệ thống dùng **20**, tham số `ATR_PERIOD`.
-2. **Đơn vị giá**: `materials/kt06/screener/ichimoku.py:325` lọc thanh khoản ở `10_000_000` trong khi `bai7.md:213` nói **10 tỷ** — hai con số chỉ khớp nếu nguồn trả giá bằng **nghìn đồng**. Hệ thống chuẩn hoá về VND ngay tại ingest (`PRICE_UNIT`) và kiểm tra khởi động.
+2. ✅ **Đơn vị giá — ĐÃ ĐÓNG 2026-12-09, không còn là xung đột.** 🔬 **MEASURED**: CafeF trả giá bằng **nghìn đồng** (`AAA` đóng cửa `6.14` = 6.140 VND). Vậy `trading_value = Close × Volume` cũng tính bằng nghìn đồng, nên ngưỡng `10_000_000` ở `materials/kt06/screener/ichimoku.py:325` **đúng bằng** 10 tỷ VND của `bai7.md:213`. Prototype ⛔ **không** sai. ⇒ `PRICE_UNIT=KVND` là mặc định; giá được **lưu đúng đơn vị nguồn** và chỉ nhân `price_to_vnd` tại chỗ dùng, nên con số trong DB luôn khớp con số CafeF công bố. `vn_cafef.check_price_unit()` chặn ngay tại ingest nếu cấu hình lệch 1000 lần.
 3. **Cột Bid/Ask footprint**: bản tóm tắt buổi 7 của KT07 ghi ngược nghĩa. Đúng là **trái = bán chủ động, phải = mua chủ động** (`KT07...md:2118`).
 
 ---
@@ -125,3 +177,4 @@ Theo backtest 808 mã 2010–2024 của `materials/kt06/bai7.md` (✅ **REPO**) 
 | Session log | Trạng thái | Nội dung |
 |---|---|---|
 | [20261207-1500-system-design-bootstrap.md](sessions/20261207-1500-system-design-bootstrap.md) | done | Thiết kế hệ thống, chốt 8 quyết định kiến trúc, dựng Phase 0: `pyproject.toml`, `.env.example`, `ptkt/config.py`, `ptkt/cli.py`, `docs/methodology-mapping.md`, 46 test. Phát hiện `vnstock` bị xoá/quarantine khỏi PyPI → Phase 1 bị chặn |
+| [20261209-1615-cafef-data-layer.md](sessions/20261209-1615-cafef-data-layer.md) | done | Khảo sát project cũ `materials/stock-screener`; dỡ blocker `vnstock` bằng CafeF; chặn hai file credential khỏi git; dựng `ptkt/data/` (db, 3 migration, CafeF reader, resample D→W, ingest+backfill resume được) + 4 lệnh CLI mới; 111 test. 🔬 Đo được CafeF chỉ lùi tới **2022-01-13** |

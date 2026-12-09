@@ -33,6 +33,8 @@ _PRICE_UNIT_TO_VND: dict[str, Decimal] = {
 
 _SIZING_MODES = ("min", "kt06", "kt07")
 _LLM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Sources with a working adapter. vnstock is absent on purpose; see VnSourceConfig.
+_VN_SOURCES = ("cafef", "fireant")
 
 
 class ConfigError(Exception):
@@ -290,8 +292,23 @@ class GateConfig:
 
 @dataclass(frozen=True)
 class VnSourceConfig:
+    """Where Vietnamese stock OHLCV comes from.
+
+    ``cafef`` is the default and the only source that runs unattended. It publishes
+    one zip per trading session containing the whole market, with no login and no API
+    key, so a single HTTP request covers every symbol. Measured on 2026-12-09: the
+    2026-12-08 archive held 1,269 rows across HSX, HNX and UPCOM.
+
+    ``fireant`` reads the FireAnt desktop app's ``.DAT`` files and therefore only
+    works on a Windows machine that has that app installed. It is a fallback for
+    sessions CafeF is missing, never part of the scheduler.
+
+    ``vnstock`` is deliberately absent. PyPI removed the project outright (measured
+    2026-12-07) and CafeF covers the same ground, so nothing in this system depends
+    on it.
+    """
+
     default_source: str
-    vnstock_source: str
     fireant_db_path: Path | None
     fireant_insert_all: bool
     price_unit: str
@@ -314,11 +331,96 @@ class VnSourceConfig:
         if raw_path and raw_path.startswith("[") and raw_path.endswith("]"):
             raw_path = None
         return cls(
-            default_source=_choice("VN_DEFAULT_SOURCE", "vnstock", ("vnstock", "fireant")),
-            vnstock_source=_choice("VNSTOCK_SOURCE", "VCI", ("VCI", "TCBS")),
+            default_source=_choice("VN_DEFAULT_SOURCE", "cafef", _VN_SOURCES),
             fireant_db_path=Path(raw_path) if raw_path else None,
             fireant_insert_all=_bool("FIREANT_INSERT_ALL", False),
-            price_unit=_choice("PRICE_UNIT", "VND", tuple(_PRICE_UNIT_TO_VND)),
+            # KVND, not VND: measured 2026-12-09, CafeF quotes in thousands of dong
+            # (AAA closing at 6.14 means 6,140 VND). This is also why the prototype's
+            # 10_000_000 liquidity threshold equals the course's 10 billion VND.
+            price_unit=_choice("PRICE_UNIT", "KVND", tuple(_PRICE_UNIT_TO_VND)),
+        )
+
+
+@dataclass(frozen=True)
+class CafefConfig:
+    """The CafeF end-of-day archive.
+
+    URL shape, confirmed by request on 2026-12-09:
+
+        <base_url>/<YYYYMMDD>/CafeF.SolieuGD.<DDMMYYYY>.zip
+
+    A session with no trading returns 404 with a JSON body. That is the normal
+    answer for a weekend or a holiday, not a failure, so the ingest layer treats a
+    404 as "no session" and only escalates when a session that should exist is
+    missing.
+    """
+
+    base_url: str
+    request_delay_sec: Decimal
+    backfill_start: str
+    timeout_sec: Decimal
+
+    @classmethod
+    def load(cls) -> CafefConfig:
+        return cls(
+            base_url=_str("CAFEF_BASE_URL", "https://cafef1.mediacdn.vn/data/ami_data"),
+            # A full backfill is roughly 1,270 requests against someone else's free
+            # service. One second between them keeps that civil.
+            request_delay_sec=_decimal("CAFEF_REQUEST_DELAY_SEC", "1.0"),
+            # 2022-01-13, not 2010: measured 2026-12-09, that is the oldest session
+            # the archive still serves. See vn_cafef.EARLIEST_SESSION.
+            backfill_start=_str("CAFEF_BACKFILL_START", "2022-01-13"),
+            timeout_sec=_decimal("CAFEF_TIMEOUT_SEC", "30"),
+        )
+
+
+@dataclass(frozen=True)
+class QmvConfig:
+    """QMV money-flow reference data, behind a student login.
+
+    Endpoints, from the user's earlier project (``materials/stock-screener``):
+
+        POST <base_url>/login                            form: UserName, Password, btnLogin
+        GET  <base_url>/bbsym/GetChiSoTienVaoCoPhieu      query: id=<SYMBOL>&nDay=<n>
+
+    Off by default. The credentials are the user's own account, so nothing contacts
+    QMV until ``QMV_ENABLED`` is set deliberately.
+
+    The response carries ``TargetPrice1``, ``TargetPrice2`` and ``StopLoss``. Those
+    are QMV's own numbers and this system does not emit price targets, so they are
+    stored in the raw payload for traceability and never rendered into a message.
+    """
+
+    enabled: bool
+    username: str | None
+    password: str | None
+    base_url: str
+    nday: int
+    timeout_sec: Decimal
+
+    def require_credentials(self) -> tuple[str, str]:
+        missing = [
+            key
+            for key, value in (
+                ("QMV_USERNAME", self.username),
+                ("QMV_PASSWORD", self.password),
+            )
+            if not value
+        ]
+        if missing:
+            raise MissingConfigError(missing, "the QMV reference data source")
+        assert self.username is not None and self.password is not None
+        return self.username, self.password
+
+    @classmethod
+    def load(cls) -> QmvConfig:
+        return cls(
+            enabled=_bool("QMV_ENABLED", False),
+            username=_raw("QMV_USERNAME"),
+            password=_raw("QMV_PASSWORD"),
+            base_url=_str("QMV_BASE_URL", "https://fintech.qmvgroup.com"),
+            nday=_positive_int("QMV_NDAY", 50),
+            timeout_sec=_decimal("QMV_TIMEOUT_SEC", "30"),
         )
 
 
@@ -446,15 +548,17 @@ class LlmConfig:
 
 @dataclass(frozen=True)
 class ImportConfig:
-    """Directories holding hand-exported reference data.
+    """Directory holding hand-exported reference data.
 
-    VNOrderFlow and QMV are both behind a student login, so the first version reads
-    files the user exports by hand. When a field is absent the report says "chưa có
-    dữ liệu" rather than guessing.
+    VNOrderFlow is behind a student login and its API is not known, so it is read
+    from files the user exports by hand. When a field is absent the report says
+    "chưa có dữ liệu" rather than guessing.
+
+    QMV used to be read this way too. It has a usable HTTP API, so it moved to
+    :class:`QmvConfig`; there is no ``QMV_IMPORT_DIR`` any more.
     """
 
     vnorderflow_dir: Path | None
-    qmv_dir: Path | None
 
     @classmethod
     def load(cls) -> ImportConfig:
@@ -464,7 +568,6 @@ class ImportConfig:
 
         return cls(
             vnorderflow_dir=_dir("VNORDERFLOW_IMPORT_DIR"),
-            qmv_dir=_dir("QMV_IMPORT_DIR"),
         )
 
 
@@ -479,6 +582,8 @@ class Config:
     indicators: IndicatorConfig
     gates: GateConfig
     vn: VnSourceConfig
+    cafef: CafefConfig
+    qmv: QmvConfig
     crypto: CryptoConfig
     telegram: TelegramConfig
     llm: LlmConfig
@@ -498,6 +603,8 @@ class Config:
             indicators=IndicatorConfig.load(),
             gates=GateConfig.load(),
             vn=VnSourceConfig.load(),
+            cafef=CafefConfig.load(),
+            qmv=QmvConfig.load(),
             crypto=CryptoConfig.load(),
             telegram=TelegramConfig.load(),
             llm=LlmConfig.load(),
@@ -520,14 +627,18 @@ class Config:
             "VALUE_AREA_PCT", "VALUE_AREA_ROWS", "VOLUME_HIGH_MULT",
             "MIN_TRADING_VALUE_MA20_VND", "MIN_PRICE_VND", "MIN_MARKET_CAP_VND",
             "MIN_BARS_DAILY",
-            "VN_DEFAULT_SOURCE", "VNSTOCK_SOURCE", "FIREANT_DB_PATH", "FIREANT_INSERT_ALL",
+            "VN_DEFAULT_SOURCE", "FIREANT_DB_PATH", "FIREANT_INSERT_ALL",
             "PRICE_UNIT",
+            "CAFEF_BASE_URL", "CAFEF_REQUEST_DELAY_SEC", "CAFEF_BACKFILL_START",
+            "CAFEF_TIMEOUT_SEC",
+            "QMV_ENABLED", "QMV_USERNAME", "QMV_PASSWORD", "QMV_BASE_URL", "QMV_NDAY",
+            "QMV_TIMEOUT_SEC",
             "CRYPTO_EXCHANGE", "CRYPTO_SYMBOLS", "CRYPTO_MIN_QUOTE_VOLUME_USD",
             "BINANCE_API_KEY", "BINANCE_API_SECRET",
             "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID", "TELEGRAM_ALLOWED_USER_IDS",
             "PUSH_MIN_SCORE", "PUSH_MAX_MESSAGES",
             "ANTHROPIC_API_KEY", "LLM_MODEL", "LLM_EFFORT", "LLM_DAILY_BUDGET_USD",
             "LLM_ENABLED",
-            "VNORDERFLOW_IMPORT_DIR", "QMV_IMPORT_DIR",
+            "VNORDERFLOW_IMPORT_DIR",
         )
         return [key for key in known if _raw(key) is not None]

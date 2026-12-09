@@ -32,14 +32,17 @@ ALL_KEYS = (
     "ATR_PERIOD", "ICHIMOKU_TENKAN", "ICHIMOKU_KIJUN", "ICHIMOKU_SENKOU_B",
     "VALUE_AREA_PCT", "VALUE_AREA_ROWS", "VOLUME_HIGH_MULT",
     "MIN_TRADING_VALUE_MA20_VND", "MIN_PRICE_VND", "MIN_MARKET_CAP_VND", "MIN_BARS_DAILY",
-    "VN_DEFAULT_SOURCE", "VNSTOCK_SOURCE", "FIREANT_DB_PATH", "FIREANT_INSERT_ALL",
+    "VN_DEFAULT_SOURCE", "FIREANT_DB_PATH", "FIREANT_INSERT_ALL",
     "PRICE_UNIT",
+    "CAFEF_BASE_URL", "CAFEF_REQUEST_DELAY_SEC", "CAFEF_BACKFILL_START", "CAFEF_TIMEOUT_SEC",
+    "QMV_ENABLED", "QMV_USERNAME", "QMV_PASSWORD", "QMV_BASE_URL", "QMV_NDAY",
+    "QMV_TIMEOUT_SEC",
     "CRYPTO_EXCHANGE", "CRYPTO_SYMBOLS", "CRYPTO_MIN_QUOTE_VOLUME_USD",
     "BINANCE_API_KEY", "BINANCE_API_SECRET",
     "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHANNEL_ID", "TELEGRAM_ALLOWED_USER_IDS",
     "PUSH_MIN_SCORE", "PUSH_MAX_MESSAGES",
     "ANTHROPIC_API_KEY", "LLM_MODEL", "LLM_EFFORT", "LLM_DAILY_BUDGET_USD", "LLM_ENABLED",
-    "VNORDERFLOW_IMPORT_DIR", "QMV_IMPORT_DIR",
+    "VNORDERFLOW_IMPORT_DIR",
 )
 
 
@@ -185,7 +188,10 @@ def test_llm_defaults(clean_env):
         ("ATR_PERIOD", "0", "a zero period cannot produce an average"),
         ("ATR_PERIOD", "twenty", "not a number"),
         ("PRICE_UNIT", "USD", "only VND and KVND are handled by the ingest layer"),
-        ("VN_DEFAULT_SOURCE", "cafef", "no adapter exists for it"),
+        # vnstock was removed from PyPI and CafeF replaced it, so naming it is now an
+        # error rather than the default it used to be.
+        ("VN_DEFAULT_SOURCE", "vnstock", "no adapter exists for it any more"),
+        ("QMV_NDAY", "0", "asking for zero sessions returns nothing useful"),
         ("LLM_EFFORT", "turbo", "not an effort level the API accepts"),
         ("TELEGRAM_ALLOWED_USER_IDS", "alice,bob", "Telegram ids are integers"),
         ("VALUE_AREA_PCT", "70", "must be a fraction, not a percentage"),
@@ -250,12 +256,47 @@ def test_unset_keys_are_not_reported_as_used(clean_env, monkeypatch):
 def test_price_unit_conversion_factor(clean_env, monkeypatch):
     """The prototype filtered liquidity at 10_000_000 while the course says 10 billion.
 
-    Those agree only if the source reports prices in thousands of VND, so the factor
-    has to be explicit rather than guessed per data source.
+    Measured on 2026-12-09, those agree exactly: CafeF quotes thousands of dong, so
+    10_000_000 thousand dong *is* 10 billion dong. KVND is therefore the default,
+    and the factor stays explicit rather than guessed per data source.
     """
+    assert Config.load(clean_env).vn.price_to_vnd == Decimal(1000), "KVND is the default"
+    monkeypatch.setenv("PRICE_UNIT", "VND")
     assert Config.load(clean_env).vn.price_to_vnd == Decimal(1)
-    monkeypatch.setenv("PRICE_UNIT", "KVND")
-    assert Config.load(clean_env).vn.price_to_vnd == Decimal(1000)
+
+
+def test_cafef_is_the_default_vn_source(clean_env):
+    """vnstock was removed from PyPI; CafeF needs no login and covers the market."""
+    cfg = Config.load(clean_env)
+    assert cfg.vn.default_source == "cafef"
+    assert "cafef1.mediacdn.vn" in cfg.cafef.base_url
+
+
+def test_qmv_is_off_until_turned_on(clean_env):
+    """Nothing contacts QMV with the user's own credentials by default."""
+    cfg = Config.load(clean_env)
+    assert cfg.qmv.enabled is False
+    assert cfg.qmv.username is None
+    assert cfg.qmv.password is None
+
+
+def test_qmv_reports_both_missing_credentials_at_once(clean_env, monkeypatch):
+    monkeypatch.setenv("QMV_ENABLED", "true")
+    cfg = Config.load(clean_env)
+    with pytest.raises(MissingConfigError) as exc:
+        cfg.qmv.require_credentials()
+    assert exc.value.keys == ["QMV_USERNAME", "QMV_PASSWORD"]
+
+
+def test_qmv_password_is_reported_by_name_only(clean_env, monkeypatch):
+    """env_keys_used feeds run_log; a credential must never reach it."""
+    secret = "qmv-password-that-must-not-appear"
+    monkeypatch.setenv("QMV_USERNAME", "someone@example.com")
+    monkeypatch.setenv("QMV_PASSWORD", secret)
+    keys = Config.load(clean_env).env_keys_used()
+    assert "QMV_PASSWORD" in keys
+    assert secret not in keys
+    assert not any(secret in key for key in keys)
 
 
 def test_timezone_resolves(clean_env):

@@ -10,7 +10,9 @@ them, rather than returning an empty result that looks like "no signals today".
 
 from __future__ import annotations
 
+import logging
 import sys
+from datetime import date, timedelta
 from typing import Annotated
 
 import typer
@@ -41,6 +43,14 @@ def _force_utf8_output() -> None:
 
 _force_utf8_output()
 
+# The data layer reports repaired rows and unit mismatches through logging. Those
+# are facts about the market data, so they belong on screen rather than discarded.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    stream=sys.stderr,
+)
+
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
@@ -51,7 +61,6 @@ err_console = Console(stderr=True)
 
 # Phase numbers refer to the approved plan; see the session log in memory/sessions/.
 _PENDING: dict[str, str] = {
-    "ingest": "Phase 1 — data layer",
     "scan": "Phase 2 — KT06 engine",
     "backtest": "Phase 3 — backtest and SQN",
     "analyze": "Phase 4 — KT07 engine",
@@ -134,8 +143,15 @@ def show_config(
         "value area",
         f"{cfg.indicators.value_area_pct:%} over {cfg.indicators.value_area_rows} rows",
     )
-    settings.add_row("VN source", f"{cfg.vn.default_source} ({cfg.vn.vnstock_source})")
+    settings.add_row("VN source", cfg.vn.default_source)
     settings.add_row("price unit", f"{cfg.vn.price_unit} (x{cfg.vn.price_to_vnd} to VND)")
+    settings.add_row(
+        "CafeF",
+        f"delay {cfg.cafef.request_delay_sec}s, backfill from {cfg.cafef.backfill_start}",
+    )
+    settings.add_row(
+        "QMV", f"enabled={cfg.qmv.enabled}, nDay={cfg.qmv.nday}" if cfg.qmv.enabled else "disabled"
+    )
     settings.add_row("crypto exchange", cfg.crypto.exchange)
     settings.add_row("LLM", f"{cfg.llm.model} effort={cfg.llm.effort} enabled={cfg.llm.enabled}")
     console.print(settings)
@@ -177,15 +193,402 @@ def show_config(
 # Pending commands
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+# Data layer
+# --------------------------------------------------------------------------- #
+
+def _load_config(env_file: str | None) -> Config:
+    try:
+        return Config.load(env_file)
+    except ConfigError as exc:
+        err_console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=1) from exc
+
+
+def _engine_or_exit(cfg: Config):
+    from ptkt.data.db import get_engine
+
+    try:
+        url = cfg.db.require()
+    except ConfigError as exc:
+        err_console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=1) from exc
+    return get_engine(url)
+
+
+def _parse_day(value: str, label: str) -> date:
+    # date.fromisoformat, not datetime.strptime: a calendar date has no time and no
+    # zone, so building a naive datetime here would be a detour through exactly the
+    # type the DTZ lint rule exists to keep out of this codebase.
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        err_console.print(
+            f"[red]{label}={value!r} is not a date. Use YYYY-MM-DD (AGENTS.md section 4.3).[/]"
+        )
+        raise typer.Exit(code=1) from exc
+
+
+def _report_ingest(report, title: str) -> None:
+    table = Table(title=title, title_justify="left")
+    table.add_column("Measure")
+    table.add_column("Value", justify="right")
+    table.add_row("days requested", str(report.requested))
+    table.add_row("sessions with data", str(report.sessions_with_data))
+    table.add_row("days with no session", str(report.sessions_absent))
+    if report.skipped_existing:
+        table.add_row("already stored, skipped", str(report.skipped_existing))
+    table.add_row("rows written", str(report.rows_written))
+    table.add_row("distinct symbols", str(len(report.symbols_seen)))
+    for exchange, count in sorted(report.exchanges.items()):
+        table.add_row(f"  rows from {exchange}", str(count))
+    console.print(table)
+
+    for warning in report.warnings:
+        err_console.print(f"[yellow]Warning:[/] {warning}")
+    if report.failures:
+        err_console.print(f"[red]{len(report.failures)} day(s) failed:[/]")
+        for day, message in report.failures[:10]:
+            err_console.print(f"  {day:%Y-%m-%d}: {message}")
+        if len(report.failures) > 10:
+            err_console.print(f"  ... and {len(report.failures) - 10} more")
+
+
 @app.command()
 def ingest(
     market: Annotated[str, typer.Argument(help="vn or crypto.")],
-    source: Annotated[str | None, typer.Option("--source", help="vnstock or fireant (VN only).")] = None,
-    count: Annotated[int | None, typer.Option("--count", help="Number of daily bars to fetch.")] = None,
-    symbols: Annotated[str | None, typer.Option("--symbols", help="Comma-separated symbols.")] = None,
+    source: Annotated[
+        str | None, typer.Option("--source", help="cafef or fireant (VN only).")
+    ] = None,
+    day: Annotated[
+        str | None, typer.Option("--date", help="A single session, YYYY-MM-DD.")
+    ] = None,
+    count: Annotated[
+        int | None, typer.Option("--count", help="Number of recent weekdays to fetch.")
+    ] = None,
+    env_file: Annotated[str | None, typer.Option("--env-file", help="Path to a .env file.")] = None,
 ) -> None:
-    """Fetch OHLCV into the database."""
-    _not_implemented("ingest")
+    """Fetch OHLCV into the database.
+
+    CafeF is session-scoped: one request returns every symbol on the market, so this
+    iterates over days rather than symbols. With neither --date nor --count it
+    fetches the last two weekdays, which covers a late-published session.
+    """
+    if market not in ("vn", "crypto"):
+        err_console.print(f"[red]market must be 'vn' or 'crypto', got {market!r}.[/]")
+        raise typer.Exit(code=1)
+    if market == "crypto":
+        err_console.print(
+            "[yellow]`ptkt ingest crypto` is not implemented yet.[/] "
+            "It is scheduled for Phase 10 — crypto parity.\n"
+            "Nothing was read and nothing was written."
+        )
+        raise typer.Exit(code=2)
+
+    cfg = _load_config(env_file)
+    chosen = source or cfg.vn.default_source
+    if chosen != "cafef":
+        err_console.print(
+            f"[yellow]`--source {chosen}` is not implemented yet.[/] "
+            "Only 'cafef' is available; FireAnt is scheduled for a later phase and "
+            "only runs on a Windows machine with the FireAnt desktop app.\n"
+            "Nothing was read and nothing was written."
+        )
+        raise typer.Exit(code=2)
+
+    from ptkt.data.ingest import ingest_cafef_days
+    from ptkt.data.sources._common import local_today, session_days
+
+    if day is not None:
+        days = [_parse_day(day, "--date")]
+    else:
+        end = local_today(cfg.db.local_tz_name)
+        span = count if count is not None else 2
+        # Reach back far enough in calendar days to find `span` weekdays.
+        start = end - timedelta(days=span * 2 + 7)
+        days = session_days(start, end)[-span:]
+
+    engine = _engine_or_exit(cfg)
+    console.print(
+        f"Fetching {len(days)} session(s) from CafeF, "
+        f"{days[0]:%Y-%m-%d} to {days[-1]:%Y-%m-%d}."
+    )
+    report = ingest_cafef_days(
+        engine,
+        days,
+        base_url=cfg.cafef.base_url,
+        delay_sec=float(cfg.cafef.request_delay_sec),
+        timeout_sec=float(cfg.cafef.timeout_sec),
+        tz_name=cfg.db.local_tz_name,
+        price_unit=cfg.vn.price_unit,
+    )
+    _report_ingest(report, "Ingest")
+    if report.failures:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def backfill(
+    market: Annotated[str, typer.Argument(help="vn (only market supported).")] = "vn",
+    start: Annotated[
+        str | None, typer.Option("--start", help="First session, YYYY-MM-DD.")
+    ] = None,
+    end: Annotated[str | None, typer.Option("--end", help="Last session, YYYY-MM-DD.")] = None,
+    env_file: Annotated[str | None, typer.Option("--env-file", help="Path to a .env file.")] = None,
+) -> None:
+    """Backfill deep history from CafeF, one session per request.
+
+    Resumable: days already stored are skipped, so an interrupted run can simply be
+    repeated. Fifteen years is roughly 3,900 requests against a free service, so
+    CAFEF_REQUEST_DELAY_SEC applies between them.
+
+    Run migration 001_drop_retention.sql first. With a 300-day retention policy
+    still attached, the backfill and the policy fight each other.
+    """
+    if market != "vn":
+        err_console.print(f"[red]backfill only supports market 'vn', got {market!r}.[/]")
+        raise typer.Exit(code=1)
+
+    cfg = _load_config(env_file)
+    from ptkt.data.db import retention_policies
+    from ptkt.data.ingest import backfill_range
+    from ptkt.data.sources import vn_cafef
+    from ptkt.data.sources._common import local_today, session_days
+
+    start_day = _parse_day(start or cfg.cafef.backfill_start, "--start")
+    end_day = _parse_day(end, "--end") if end else local_today(cfg.db.local_tz_name)
+    if start_day > end_day:
+        err_console.print(f"[red]--start {start_day} is after --end {end_day}.[/]")
+        raise typer.Exit(code=1)
+
+    # Measured 2026-12-09: the archive starts at 2022-01-13. Requesting earlier dates
+    # is not an error, but it is thousands of certain 404s, so say so and move the
+    # start rather than spending the requests.
+    if start_day < vn_cafef.EARLIEST_SESSION:
+        wasted = len(session_days(start_day, vn_cafef.EARLIEST_SESSION)) - 1
+        err_console.print(
+            f"[yellow]CafeF's oldest session is {vn_cafef.EARLIEST_SESSION:%Y-%m-%d} "
+            f"(measured 2026-12-09).[/] Starting from {start_day:%Y-%m-%d} would spend "
+            f"about {wasted} request(s) on guaranteed 404s, so the start moves to "
+            f"{vn_cafef.EARLIEST_SESSION:%Y-%m-%d}.\n"
+            "For history before that, use FireAnt on a Windows machine."
+        )
+        start_day = vn_cafef.EARLIEST_SESSION
+
+    engine = _engine_or_exit(cfg)
+
+    # Refuse to spend thousands of requests filling a table that deletes history.
+    try:
+        attached = retention_policies(engine)
+    except Exception as exc:  # noqa: BLE001 - a non-Timescale database is fine here
+        attached = []
+        console.print(f"[dim]Could not read retention policies ({exc}); continuing.[/]")
+    if attached:
+        err_console.print(
+            "[red]A retention policy is still attached to: "
+            f"{', '.join(attached)}.[/]\n"
+            "It would delete the history as fast as this backfill writes it. "
+            "Apply ptkt/data/migrations/001_drop_retention.sql first."
+        )
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"Backfilling {start_day:%Y-%m-%d} to {end_day:%Y-%m-%d} "
+        f"with {cfg.cafef.request_delay_sec}s between requests. Interrupt and re-run to resume."
+    )
+    report = backfill_range(
+        engine,
+        start_day,
+        end_day,
+        base_url=cfg.cafef.base_url,
+        delay_sec=float(cfg.cafef.request_delay_sec),
+        timeout_sec=float(cfg.cafef.timeout_sec),
+        tz_name=cfg.db.local_tz_name,
+        price_unit=cfg.vn.price_unit,
+    )
+    _report_ingest(report, "Backfill")
+    if report.failures:
+        raise typer.Exit(code=1)
+
+
+@app.command("probe-source")
+def probe_source(
+    days: Annotated[
+        str,
+        typer.Argument(help="Comma-separated dates to try, YYYY-MM-DD."),
+    ],
+    env_file: Annotated[str | None, typer.Option("--env-file", help="Path to a .env file.")] = None,
+) -> None:
+    """Ask CafeF for specific sessions and report what came back.
+
+    Touches no database. This is how to measure how far back the archive reaches
+    before committing to a backfill range, and how to tell a holiday (404) from an
+    outage (anything else).
+    """
+    cfg = _load_config(env_file)
+    from ptkt.data.sources import vn_cafef
+
+    table = Table(title="CafeF probe", title_justify="left")
+    table.add_column("Session")
+    table.add_column("Present")
+    table.add_column("Rows", justify="right")
+    table.add_column("Exchanges")
+    table.add_column("Median close", justify="right")
+
+    http = vn_cafef.make_session()
+    any_error = False
+    for raw in [part.strip() for part in days.split(",") if part.strip()]:
+        probe_day = _parse_day(raw, "date")
+        try:
+            result = vn_cafef.fetch_session(
+                probe_day,
+                session=http,
+                base_url=cfg.cafef.base_url,
+                timeout=float(cfg.cafef.timeout_sec),
+                tz_name=cfg.db.local_tz_name,
+            )
+        except vn_cafef.CafefError as exc:
+            any_error = True
+            table.add_row(f"{probe_day:%Y-%m-%d}", "[red]error[/]", "-", str(exc), "-")
+            continue
+        if not result.present:
+            table.add_row(
+                f"{probe_day:%Y-%m-%d}", "[yellow]no session[/]", "0", "(404)", "-"
+            )
+            continue
+        closes = result.frame["close"].astype(float)
+        table.add_row(
+            f"{probe_day:%Y-%m-%d}",
+            "[green]yes[/]",
+            str(result.rows),
+            ", ".join(f"{k}:{v}" for k, v in sorted(result.exchanges.items())),
+            f"{closes.median():,.2f}" if not closes.empty else "-",
+        )
+        for problem in vn_cafef.check_price_unit(result.frame, cfg.vn.price_unit):
+            err_console.print(f"[yellow]Warning:[/] {problem}")
+
+    console.print(table)
+    console.print(
+        f"[dim]Prices are reported in the source's own unit; PRICE_UNIT={cfg.vn.price_unit}.[/]"
+    )
+    if any_error:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def migrate(
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Actually run the migrations.")
+    ] = False,
+    env_file: Annotated[str | None, typer.Option("--env-file", help="Path to a .env file.")] = None,
+) -> None:
+    """Show, or apply, the schema migrations in order.
+
+    Prints the SQL and changes nothing unless --apply is passed. These statements
+    alter a table that may hold your own price history, so seeing them first is the
+    default rather than an option.
+
+    Order matters. 001 removes the 300-day retention policy, and until that is gone a
+    backfill is writing into a table that deletes its own history.
+    """
+    cfg = _load_config(env_file)
+    from ptkt.data.db import MIGRATIONS, apply_migrations, count_rows, migration_sql
+
+    if not apply:
+        console.print(
+            "[yellow]Dry run.[/] Nothing was executed. Re-run with [bold]--apply[/] to "
+            "run these against the database.\n"
+        )
+        for name in MIGRATIONS:
+            console.print(f"[bold cyan]── {name} ──[/]")
+            console.print(migration_sql(name).rstrip())
+            console.print()
+        return
+
+    engine = _engine_or_exit(cfg)
+    before = count_rows(engine, "ohlcv")
+    console.print(
+        f"Rows in `ohlcv` before: {before if before is not None else 'table does not exist yet'}"
+    )
+
+    results = apply_migrations(engine)
+
+    table = Table(title="Migrations", title_justify="left")
+    table.add_column("File")
+    table.add_column("Result")
+    table.add_column("Detail", overflow="fold")
+    for result in results:
+        table.add_row(
+            result.name,
+            "[green]applied[/]" if result.applied else "[red]failed[/]",
+            result.error or "",
+        )
+    for name in MIGRATIONS[len(results):]:
+        table.add_row(name, "[dim]not reached[/]", "")
+    console.print(table)
+
+    after = count_rows(engine, "ohlcv")
+    console.print(f"Rows in `ohlcv` after:  {after if after is not None else 'n/a'}")
+    if before is not None and after is not None and after != before:
+        err_console.print(
+            f"[red]Row count changed: {before} -> {after}.[/] "
+            "No migration should add or remove a price bar; investigate before continuing."
+        )
+        raise typer.Exit(code=1)
+
+    if any(not result.applied for result in results):
+        raise typer.Exit(code=1)
+    console.print("[green]All migrations applied.[/] Next: `ptkt db-status`.")
+
+
+@app.command("db-status")
+def db_status(
+    env_file: Annotated[str | None, typer.Option("--env-file", help="Path to a .env file.")] = None,
+) -> None:
+    """Report how much history is stored and whether anything is deleting it.
+
+    Run this before trusting a backtest. If the oldest bar is about 300 days old,
+    the earlier project's retention policy has already removed the deep history.
+    """
+    cfg = _load_config(env_file)
+    engine = _engine_or_exit(cfg)
+    from ptkt.data.db import history_span, retention_policies
+
+    try:
+        attached = retention_policies(engine)
+    except Exception as exc:  # noqa: BLE001
+        attached = []
+        console.print(f"[dim]Could not read retention policies: {exc}[/]")
+
+    if attached:
+        err_console.print(
+            f"[red]Retention policy still attached to: {', '.join(attached)}[/] — "
+            "apply migrations/001_drop_retention.sql."
+        )
+    else:
+        console.print("[green]No retention policy attached.[/]")
+
+    span = history_span(engine, market="vn", interval="1D")
+    if span.empty:
+        console.print("[yellow]No VN daily bars stored yet.[/]")
+        return
+
+    table = Table(title="Stored history (vn, 1D)", title_justify="left")
+    table.add_column("Measure")
+    table.add_column("Value", justify="right")
+    table.add_row("symbols", str(len(span)))
+    table.add_row("oldest bar", str(span["first_ts"].min()))
+    table.add_row("newest bar", str(span["last_ts"].max()))
+    table.add_row("total bars", str(int(span["bars"].sum())))
+    table.add_row("median bars/symbol", f"{span['bars'].median():.0f}")
+    enough = int((span["bars"] >= cfg.gates.min_bars_daily).sum())
+    table.add_row(f"symbols with >= {cfg.gates.min_bars_daily} bars", str(enough))
+    console.print(table)
+    if enough == 0:
+        err_console.print(
+            f"[yellow]No symbol has the {cfg.gates.min_bars_daily} bars the KT07 gate "
+            "requires. Backfill before scanning.[/]"
+        )
 
 
 @app.command()

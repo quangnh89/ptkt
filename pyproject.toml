@@ -63,6 +63,10 @@ addopts = "-q"
 [tool.ruff]
 line-length = 110
 target-version = "py311"
+# `materials/` holds the course documents and the user's earlier projects. It is
+# reference material to read, not code this project maintains, and linting it buries
+# real findings: it alone produced 283 of 285 errors on 2026-12-09.
+extend-exclude = ["materials"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "DTZ"]

@@ -1,0 +1,418 @@
+# ptkt — screener KT06 + phân tích pha KT07
+
+Hệ thống biến hai phương pháp đang ở dạng tài liệu trong `materials/` thành một thứ chạy được: quét toàn thị trường chứng khoán VN theo **KT06** (Ichimoku), phân tích pha theo **KT07** (Volume Profile, Wyckoff, VSA), rồi phát ra khuyến nghị kèm **tỷ lệ % NAV**, **stop-loss theo cấu trúc** và **vùng chốt lời**. Giao diện cuối là một bot Telegram chạy 24/7; CLI là đường kiểm chứng và vận hành.
+
+> ⚠️ **Trạng thái: đang xây dựng.** Hôm nay chỉ **tầng dữ liệu** chạy được. Chưa có tín hiệu, chưa có khuyến nghị, chưa có bot. Xem [§7 Cái gì đã chạy, cái gì chưa](#7-cái-gì-đã-chạy-cái-gì-chưa) trước khi kỳ vọng điều gì.
+
+Tài liệu này hướng dẫn **từ đầu**: dựng môi trường → dựng database → nạp dữ liệu → kiểm chứng.
+
+---
+
+## 0. Tóm tắt nhanh
+
+Nếu bạn đã có TimescaleDB và chỉ muốn chạy:
+
+```bash
+python -m venv .venv && .venv/Scripts/activate      # Windows
+pip install -e ".[dev]"
+cp .env.example .env                                 # rồi điền DATABASE_URL và NAV_VND
+
+ptkt config                      # xem cấu hình đã nhận được gì, thiếu gì
+ptkt migrate                     # XEM các câu SQL (chưa chạy gì)
+ptkt migrate --apply             # chạy thật — BẮT BUỘC làm trước khi nạp dữ liệu
+ptkt db-status                   # còn bao nhiêu lịch sử trong DB
+ptkt ingest vn                   # nạp 2 phiên gần nhất
+ptkt backfill vn                 # nạp toàn bộ lịch sử CafeF (~1.270 phiên)
+```
+
+❗Thứ tự `migrate --apply` **trước** `ingest`/`backfill` là quan trọng, không phải tuỳ ý. Lý do ở [§3](#3-database).
+
+---
+
+## 1. Yêu cầu
+
+| Thứ | Phiên bản | Ghi chú |
+|---|---|---|
+| Python | **3.11** | 🔬 Đã kiểm trên 3.11.9. ⛔ Không dùng 3.14: các package dữ liệu chưa chắc có wheel. `pyproject.toml` giới hạn `>=3.11,<3.13` |
+| PostgreSQL + TimescaleDB | **2.24 / pg17** | Phiên bản project cũ của bạn đang chạy. Bảng `ohlcv` là hypertable |
+| Mạng ra ngoài | | Để tải zip từ `cafef1.mediacdn.vn`. ⛔ Không cần API key, ⛔ không cần đăng nhập |
+
+⛔ **Không cần `vnstock`.** PyPI đã xoá hẳn package đó (🔬 đo 2026-12-07) và hệ này dùng CafeF thay thế. Nếu bạn thấy tài liệu cũ nào nhắc `vnstock`, nó đã lạc hậu.
+
+---
+
+## 2. Dựng môi trường
+
+```bash
+cd d:/projects/ptkt
+
+# 1. Virtualenv bằng đúng Python 3.11
+C:/Python311/python.exe -m venv .venv
+.venv/Scripts/activate              # Windows; Linux/macOS: source .venv/bin/activate
+
+# 2. Cài package ở chế độ editable, kèm nhóm dev (pytest, ruff)
+pip install -e ".[dev]"
+
+# 3. Kiểm tra
+ptkt --version                      # -> ptkt 0.1.0
+pytest -q                           # -> 115 passed
+ruff check .                         # -> All checks passed!
+```
+
+Nếu `ptkt` không có trong PATH, mọi lệnh dưới đây đều chạy được bằng `python -m ptkt.cli <lệnh>`.
+
+### File `.env`
+
+```bash
+cp .env.example .env
+```
+
+`.env.example` là **nơi công bố mọi key**, mỗi key có comment giải thích nó từ đâu ra. ⛔ Không commit `.env` (đã bị `.gitignore` loại).
+
+Hai key **bắt buộc, không có giá trị mặc định** để chạy tầng dữ liệu:
+
+```conf
+DATABASE_URL=postgresql+psycopg://postgres:<mật-khẩu>@localhost:5432/stockdata
+NAV_VND=                 # tổng vốn, tính bằng VND — cần cho sizing ở Phase 5
+```
+
+⛔ Hệ thống **không bao giờ tự bày ra** giá trị mặc định cho những key này. Thiếu thì nó dừng và chỉ vào `.env.example` — vì một hệ tính khối lượng mua mà đoán sai số vốn thì tệ hơn là không chạy.
+
+Xem mình đã cấu hình được gì:
+
+```bash
+ptkt config
+```
+
+Lệnh này in **tên** biến môi trường, ⛔ **không in giá trị**, nên dán nó vào một bug report là an toàn. Nó cũng có bảng "Readiness" nói rõ từng năng lực còn thiếu key nào.
+
+---
+
+## 3. Database
+
+### 3a. Nếu bạn đã có TimescaleDB đang chạy
+
+Chỉ cần trỏ `DATABASE_URL` vào đó. Nếu nó là DB của project cũ `materials/stock-screener`, hãy đọc kỹ [§3c](#3c-❗retention-policy-300-ngày) — có một thứ đang xoá dữ liệu của bạn.
+
+### 3b. Nếu muốn dựng mới bằng Docker
+
+Chưa có `deploy/docker-compose.yml` (đó là Phase 8). Tạm thời dùng file này:
+
+```yaml
+# docker-compose.yml
+services:
+  db:
+    image: timescale/timescaledb:2.24.0-pg17
+    container_name: ptkt-timescale
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: thay-doi-mat-khau-nay
+      POSTGRES_DB: stockdata
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./timescale_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d stockdata"]
+      interval: 5s
+      retries: 10
+```
+
+```bash
+docker compose up -d
+docker compose logs -f db          # đợi tới khi thấy "database system is ready"
+```
+
+Rồi trong `.env`:
+
+```conf
+DATABASE_URL=postgresql+psycopg://postgres:thay-doi-mat-khau-nay@localhost:5432/stockdata
+```
+
+### 3c. ❗Retention policy 300 ngày
+
+Đây là phần quan trọng nhất của mục này.
+
+Project cũ của bạn gắn `add_retention_policy(..., INTERVAL '300 days')` lên **cả** bảng `ohlcv` và `signal` (✅ `materials/stock-screener/app/src/models/timescaledb/ohlcv.py:76` và `.../signal.py:62`). Comment trong biến thể QuestDB ghi rõ "tối ưu cho 300 ngày", nên đó là **cố ý**, không phải tai nạn.
+
+Hệ quả: **300 ngày lịch ≈ 205 phiên** — thấp hơn ngưỡng 250 nến mà gate KT07 của hệ này đòi, và loại trừ hoàn toàn việc backtest nhiều năm. Nếu policy đó còn hoạt động, nó sẽ xoá lịch sử **nhanh bằng tốc độ bạn nạp vào**.
+
+Vì vậy:
+
+```bash
+ptkt migrate                 # XEM 3 file SQL, chưa chạy gì cả
+ptkt migrate --apply         # chạy thật
+```
+
+`ptkt migrate` **mặc định là dry-run**: nó in nguyên văn SQL rồi dừng. Những câu lệnh này sửa bảng có thể đang chứa lịch sử giá của bạn, nên xem trước là mặc định chứ không phải tuỳ chọn.
+
+| File | Việc | Vì sao theo thứ tự này |
+|---|---|---|
+| `001_drop_retention.sql` | `remove_retention_policy` cho `ohlcv` + `signal` | ⭐ **Phải chạy trước tiên.** Chưa bỏ nó thì backfill là ghi vào một cái bảng tự xoá |
+| `002_add_market_interval.sql` | Thêm cột `market`, `interval`; đổi PK thành `(market, symbol, interval, ts)` | Khoá cũ `(symbol, ts)` không giữ được đồng thời nến ngày và nến tuần — mà KT06 bắt buộc có khung tuần |
+| `003_new_tables.sql` | 9 bảng mới (`symbol_meta`, `qmv_bar`, `signal`, `recommendation`, `pushed_signal`, `bot_user`, `llm_call`, `run_log`, `orderflow_bar`) | Dựng trên schema đã đổi xong |
+
+⛔ **Không file nào `DROP TABLE`, `DELETE` hay `TRUNCATE`** — có test ghim lại điều đó (`tests/test_db.py`). `ptkt migrate --apply` còn tự **đếm số dòng `ohlcv` trước và sau**, và báo lỗi nếu con số thay đổi.
+
+### 3d. Đo thiệt hại
+
+```bash
+ptkt db-status
+```
+
+```
+No retention policy attached.
+
+Stored history (vn, 1D)
+┌────────────────────────────┬─────────────────────────┐
+│ symbols                    │                   1,269 │
+│ oldest bar                 │ 2022-01-13 00:00:00+07  │
+│ newest bar                 │ 2026-12-08 00:00:00+07  │
+│ total bars                 │               1,480,000 │
+│ symbols with >= 250 bars   │                   1,150 │
+└────────────────────────────┴─────────────────────────┘
+```
+
+❗**Nếu `oldest bar` chỉ cách hôm nay khoảng 300 ngày**, retention policy đã xoá lịch sử sâu của bạn từ trước. Không cứu lại được từ DB — phải backfill lại từ CafeF ([§5](#5-nạp-lịch-sử-backfill)).
+
+---
+
+## 4. Nạp dữ liệu hằng ngày
+
+### Hiểu nguồn trước khi dùng
+
+CafeF phát hành **một file zip cho mỗi phiên, chứa toàn bộ thị trường**:
+
+```
+https://cafef1.mediacdn.vn/data/ami_data/<YYYYMMDD>/CafeF.SolieuGD.<DDMMYYYY>.zip
+```
+
+🔬 Đo 2026-12-09, phiên 2026-12-08: 15.420 byte, 3 file CSV (`CafeF.HSX.*`, `CafeF.HNX.*`, `CafeF.UPCOM.*`), tổng **1.269 mã trong một request**.
+
+Ba điều cần biết:
+
+1. **Nguồn theo phiên, ⛔ không theo mã.** Nên `ingest` lặp theo **ngày**. Bạn ⛔ không cần đưa danh sách mã, và nạp một phiên là nạp cả thị trường.
+2. **Giá tính bằng nghìn đồng.** `AAA` đóng cửa `6.14` nghĩa là **6.140 VND**. Hệ lưu **đúng đơn vị nguồn** (`PRICE_UNIT=KVND`) và chỉ nhân 1000 tại chỗ dùng, để con số trong DB luôn khớp con số CafeF công bố. Lệch 1000 lần sẽ bị `ptkt ingest` chặn ngay tại lúc nạp.
+3. **404 nghĩa là "không có phiên", ⛔ không phải lỗi.** Cuối tuần và ngày lễ đều trả 404 (🔬 đã kiểm: 2026-12-05 là thứ Bảy → 404). Ngược lại 500 hay timeout **thì có** báo lỗi, vì "không biết" ⛔ không được ghi thành "không có giao dịch".
+
+### Thử nguồn mà ⛔ không chạm DB
+
+```bash
+ptkt probe-source "2026-12-08,2026-12-05"
+```
+
+```
+┌────────────┬────────────┬──────┬─────────────────────────────┬──────────────┐
+│ Session    │ Present    │ Rows │ Exchanges                   │ Median close │
+├────────────┼────────────┼──────┼─────────────────────────────┼──────────────┤
+│ 2026-12-08 │ yes        │ 1269 │ HNX:181, HSX:791, UPCOM:297 │         7.20 │
+│ 2026-12-05 │ no session │    0 │ (404)                       │            - │
+└────────────┴────────────┴──────┴─────────────────────────────┴──────────────┘
+```
+
+Đây là lệnh nên dùng đầu tiên: nó ⛔ không cần `DATABASE_URL`, và phân biệt rõ "ngày nghỉ" (404) với "nguồn đang hỏng" (bất cứ thứ gì khác).
+
+### Nạp
+
+```bash
+ptkt ingest vn                        # 2 phiên gần nhất (mặc định)
+ptkt ingest vn --count 10             # 10 ngày làm việc gần nhất
+ptkt ingest vn --date 2026-12-08      # đúng một phiên
+```
+
+Mặc định 2 phiên vì phiên hôm nay có thể chưa được công bố lúc bạn chạy.
+
+⚠️ **Chưa đo được CafeF công bố zip lúc mấy giờ.** Khi đặt scheduler bạn cần biết con số này — cách đo: chạy `ptkt probe-source "<hôm-nay>"` lặp lại từ ~15:00 ICT cho tới khi nó trả `yes`.
+
+---
+
+## 5. Nạp lịch sử (backfill)
+
+```bash
+ptkt backfill vn                                  # từ CAFEF_BACKFILL_START tới hôm nay
+ptkt backfill vn --start 2024-01-01               # một đoạn
+```
+
+**Backfill resume được.** Nó đọc từ DB xem những ngày nào đã có dữ liệu rồi bỏ qua, nên cứ `Ctrl-C` rồi chạy lại là tiếp tục. Cách này vẫn đúng cả khi lượt trước chết giữa lúc đang ghi, vì nó ⛔ không dựa vào file tiến độ nào.
+
+Giữa hai request có nghỉ `CAFEF_REQUEST_DELAY_SEC` (mặc định 1 giây) — toàn bộ backfill là ~1.270 request lên một dịch vụ miễn phí của người khác.
+
+⚠️ **Nên tăng delay cho lượt backfill đầu tiên.** 🔬 Ngày 2026-12-09, sau ~31 request liên tiếp thì host CafeF tạm thời không tới được (cả `curl` cũng timeout), rồi sau đó bình thường lại. ⚠️ **UNVERIFIED** là rate-limit hay sự cố mạng, nhưng với 1.270 request thì cẩn thận là rẻ:
+
+```bash
+CAFEF_REQUEST_DELAY_SEC=3 ptkt backfill vn
+```
+
+Nếu bị chặn giữa đường, backfill tự dừng sau 5 lần lỗi liên tiếp và nói rõ nó dừng ở ngày nào — ⛔ nó không chạy tiếp một cách vô nghĩa. Chạy lại là tiếp tục từ đó.
+
+### ❗CafeF chỉ lùi tới 2022-01-13
+
+🔬 Đo 2026-12-09 bằng dò nhị phân:
+
+| Phiên | Kết quả |
+|---|---|
+| **2022-01-13** | 200, 1.108 mã ⇒ **phiên cũ nhất còn phục vụ** |
+| 2022-01-12, -01-11, -01-10, -01-07, -01-06 | 404 |
+| 2021-06-09, 2020-01-02, 2019-06-11, 2016-06-09, 2015-01-02, 2010-01-04 | 404 |
+
+⇒ CafeF cho **~5 năm** (~1.270 phiên), ⛔ **không phải 15 năm**. Điều này có hai hệ quả khác nhau:
+
+- Gate 250 nến của KT07: **thừa sức đáp ứng**.
+- Backtest tham chiếu của `materials/kt06/bai7.md` chạy 808 mã trên **2010–2024**: ⛔ **không tái lập được** chỉ bằng CafeF. Và lưu ý kịch bản "chỉ vào lệnh ở vùng đáy" của bài 7 chỉ cho ~25–50 giao dịch **trong 15 năm**, nên 5 năm có thể quá mỏng để SQN có ý nghĩa thống kê.
+
+Muốn sâu hơn thì phải lấy từ **FireAnt** trên máy Windows (xem [§6](#6-fireant-chỉ-trên-máy-windows)).
+
+Nếu bạn đặt `--start` sớm hơn 2022-01-13, lệnh ⛔ không báo lỗi — nó cảnh báo và tự dịch mốc về 2022-01-13, thay vì tiêu hàng nghìn request vào 404 chắc chắn.
+
+---
+
+## 6. FireAnt — chỉ trên máy Windows
+
+FireAnt đọc database của **app desktop** (`<FIREANT_DB_PATH>/Amibroker/EOD/<TICKER>.dat`), nên nó ⛔ không chạy được trên VPS. Nó là đường **backfill lịch sử chạy tay** từ máy Windows, trỏ `DATABASE_URL` vào VPS qua SSH tunnel:
+
+```bash
+ssh -L 5432:localhost:5432 <vps>
+# rồi trên máy Windows, với DATABASE_URL=...@localhost:5432/...
+ptkt ingest vn --source fireant
+```
+
+⛔ **Chưa hiện thực** (`--source fireant` hiện trả exit code 2 và nói rõ như vậy). Chỉ cần tới nó nếu bạn quyết định backtest cần sâu hơn 5 năm.
+
+---
+
+## 7. Cái gì đã chạy, cái gì chưa
+
+| Lệnh | Trạng thái |
+|---|---|
+| `ptkt config` | ✅ chạy |
+| `ptkt probe-source` | ✅ chạy |
+| `ptkt migrate` / `--apply` | ✅ chạy |
+| `ptkt db-status` | ✅ chạy |
+| `ptkt ingest vn` | ✅ chạy (nguồn `cafef`) |
+| `ptkt backfill vn` | ✅ chạy |
+| `ptkt ingest vn --source fireant` | ⛔ exit 2 |
+| `ptkt ingest crypto` | ⛔ exit 2 — Phase 10 |
+| `ptkt scan` | ⛔ exit 2 — Phase 2 (engine KT06) |
+| `ptkt backtest` | ⛔ exit 2 — Phase 3 |
+| `ptkt analyze` | ⛔ exit 2 — Phase 4 (engine KT07) |
+| `ptkt recommend` | ⛔ exit 2 — Phase 5 |
+| `ptkt push` / `bot` / `schedule` | ⛔ exit 2 — Phase 6 |
+| `ptkt import-ref` | ⛔ exit 2 — Phase 9 (QMV, VNOrderFlow) |
+
+⭐ Một lệnh chưa làm thì **báo lỗi (exit 2)** chứ ⛔ không trả về kết quả rỗng. Với một screener, kết quả rỗng đọc thành "hôm nay không có cơ hội" — một câu trả lời sai đang đội lốt câu trả lời đúng.
+
+### ❗Điều chưa được xác minh
+
+Phải nói thẳng: **toàn bộ đường ghi vào database chưa từng chạy thật một lần nào.** Máy phát triển ⛔ không có `.env` và ⛔ không có Docker, nên `init_db`, các hàm upsert, và **cả ba file migration** chưa chạm một server PostgreSQL/TimescaleDB nào.
+
+Thay vào đó mọi câu lệnh SQL đã được **compile** bằng dialect `postgresql` của SQLAlchemy — bắt được tên cột sai, `ON CONFLICT` sai cú pháp, construct dialect không nhận. ⛔ **Không** bắt được: tương tác với chunk đã nén, `remove_retention_policy` có tồn tại ở TimescaleDB 2.24 hay không.
+
+⇒ **Lần đầu bạn chạy `ptkt migrate --apply` là lần đầu đoạn code đó gặp một database thật.** Hãy chạy `ptkt migrate` (dry-run) trước, và nếu DB đang chứa dữ liệu quý thì backup trước đã.
+
+Danh sách đầy đủ 10 điểm chưa xác minh: `memory/sessions/20261209-1615-cafef-data-layer.md`, mục **Chưa xác minh / chưa làm**.
+
+---
+
+## 8. QMV — dữ liệu dòng tiền
+
+Project cũ của bạn đã reverse-engineer xong API của QMV, nên nó ⛔ không còn là chuyện nhập liệu tay:
+
+```
+POST https://fintech.qmvgroup.com/login                       (form: UserName, Password, btnLogin)
+GET  https://fintech.qmvgroup.com/bbsym/GetChiSoTienVaoCoPhieu?id=<MÃ>&nDay=50
+```
+
+Cấu hình (⛔ tắt theo mặc định — hệ ⛔ không liên lạc với QMV cho tới khi bạn bật tường minh):
+
+```conf
+QMV_ENABLED=true
+QMV_USERNAME=
+QMV_PASSWORD=
+```
+
+⛔ **Client chưa được viết** (Phase 9). Hiện chỉ có config key.
+
+⛔ **Một luật thiết kế về QMV:** response có `TargetPrice1`, `TargetPrice2`, `StopLoss` — đó là **giá mục tiêu do QMV phát ra**. Hệ này ⛔ **không phát ra price target** (xem [§9](#9-vì-sao-hệ-này-không-phát-ra-price-target)), nên ba trường đó chỉ nằm trong `qmv_bar.raw` để truy vết và ⛔ **không bao giờ** được nâng thành cột hay hiện trong tin nhắn. Có test ghim lại.
+
+### ❗Việc cần bạn làm, về bảo mật
+
+`materials/stock-screener/login_api.txt` chứa một **bản capture đăng nhập thật** (`UserName=`, `Password=`, `ASP.NET_SessionId`), và `.env.debug.7z` là archive của các file env. Cả hai đã bị `.gitignore` chặn khỏi git, nhưng **vẫn nằm trên đĩa**.
+
+Mọi thứ hữu ích đã được rút ra (endpoint và schema đã ghi ở `memory/MEMORY.md`), nên ⛔ không cần giữ bản capture nữa. Đề xuất: **xoá hai file đó**, và **đổi mật khẩu QMV** vì nó đã nằm không được bảo vệ trên đĩa một thời gian.
+
+---
+
+## 9. Vì sao hệ này ⛔ không phát ra price target
+
+Đây là ràng buộc của **chính phương pháp**, ⛔ không phải lựa chọn kỹ thuật — nên đừng "sửa" nó về sau:
+
+| Nguồn | Nội dung |
+|---|---|
+| `materials/kt07/KT07-Phuong-phap-tong-hop.md:1643` | R:R là "la bàn, không phải cái lồng"; ⛔ không chốt lời cứng theo tỷ lệ R:R |
+| `...:896` | Point & Figure đo mục tiêu giá: giảng viên cho rằng độ chính xác không cao, **không khuyến khích** |
+| `materials/kt06/bai8.md:824` | Giá đạt target → **cảnh giác**, ⛔ KHÔNG tự động bán |
+| `...kt07-chart-analyst/SKILL.md:52` | **KHÔNG đưa giá mục tiêu** |
+
+Thay vào đó TP là **thang chốt lời từng phần**: vùng cảnh giác (VAH, HVN, nPOC chưa test) + luật thoát 1/3-1/3-1/3 + 7 tín hiệu chốt lời + 4 tín hiệu cắt ngay. Chi tiết kèm số dòng: `docs/methodology-mapping.md` §4.5.
+
+Và mọi tin nhắn đều kết thúc bằng câu này, do **code nối vào** chứ ⛔ không tin LLM tự thêm:
+
+> Đây là phân tích theo phương pháp để bạn tự kiểm chứng, không phải khuyến nghị đầu tư.
+
+---
+
+## 10. Cấu trúc thư mục
+
+```
+ptkt/
+  config.py                    # đọc .env; ⛔ key bắt buộc KHÔNG có mặc định
+  cli.py                       # mọi lệnh
+  data/
+    db.py                      # schema, upsert, migration runner, vá giá 0
+    ingest.py                  # orchestration: lặp theo ngày, resume, đếm kết quả
+    resample.py                # D -> W (nhãn = phiên cuối của tuần)
+    migrations/                # 001 bỏ retention -> 002 đổi PK -> 003 bảng mới
+    sources/
+      vn_cafef.py              # ⭐ nguồn chính
+      _common.py               # quy ước timestamp, enumerate ngày
+tests/                         # 115 test, ⛔ không cần DB
+docs/methodology-mapping.md    # ⭐ hợp đồng giữa code và giáo trình
+memory/
+  MEMORY.md                    # ⭐ dữ kiện bền; đọc file này trước
+  sessions/                    # log từng lượt làm việc, kèm mục "Chưa xác minh"
+materials/                     # giáo trình KT06/KT07 + project cũ (⛔ không commit)
+AGENTS.md                      # luật vận hành repo
+```
+
+Hai file nên đọc trước khi sửa bất cứ thứ gì:
+
+- **`memory/MEMORY.md`** — những dữ kiện ⛔ không suy ra được từ code: vì sao chọn CafeF, bốn lỗi của project cũ ⛔ không được port theo, các điểm xung đột trong giáo trình đã chốt.
+- **`docs/methodology-mapping.md`** — mọi luật nghiệp vụ đều trỏ về `file:dòng` trong `materials/`. Sửa một con số trong code mà ⛔ không sửa dòng tương ứng ở đó là đang đi lệch khỏi phương pháp mà không ghi lại.
+
+---
+
+## 11. Gỡ lỗi
+
+| Hiện tượng | Nguyên nhân |
+|---|---|
+| `Missing required setting(s) for database access: DATABASE_URL` | Chưa có `.env`, hoặc key để trống. `ptkt config` cho biết chính xác thiếu gì. Để trống ⛔ không được coi là giá trị rỗng — nó là "chưa đặt" |
+| `A retention policy is still attached to: ohlcv` | `ptkt backfill` từ chối chạy khi chưa `ptkt migrate --apply`. Đúng như thiết kế — xem [§3c](#3c-❗retention-policy-300-ngày) |
+| `probe-source` trả `no session` cho một ngày làm việc | Có thể là ngày lễ. Thử vài ngày liền kề; nếu cả tuần đều 404 thì nguồn có vấn đề |
+| `probe-source`/`ingest` trả `error ... Connection ... timed out` | ⚠️ Host CafeF tạm thời không tới được. 🔬 Gặp thật 2026-12-09: sau ~31 request liên tiếp thì cả `ptkt` **và** `curl` đều timeout (`http_code 000`), dù cùng URL đó trước đó trả 200 nhiều lần. ⚠️ **UNVERIFIED** là rate-limit hay chỉ là sự cố mạng. ⇒ Nghỉ vài phút rồi thử lại; nếu backfill hay bị thế, **tăng `CAFEF_REQUEST_DELAY_SEC`** lên 2–3 giây. Lưu ý đây là lỗi **thật** (exit 1), ⛔ không bị ghi nhầm thành "không có phiên" |
+| `ingest` cảnh báo `PRICE_UNIT=VND but the median close is 7.20` | `PRICE_UNIT` đặt sai. CafeF trả nghìn đồng ⇒ phải là `KVND`. Nếu không sửa, mọi ngưỡng thanh khoản và mọi khối lượng mua sẽ lệch 1000 lần |
+| `Row count changed: N -> M` sau `migrate --apply` | ❗Nghiêm trọng. ⛔ Không migration nào được thêm hay xoá một nến giá. Dừng và điều tra |
+| Tiếng Việt ra dấu hỏi trên console Windows | `ptkt/cli.py` đã gọi `_force_utf8_output()` khi import. Nếu vẫn lỗi, thử `chcp 65001` |
+| `ruff check .` báo hàng trăm lỗi | Bạn đang lint cả `materials/`. `pyproject.toml` đã `extend-exclude`; dùng `ruff check .` từ thư mục gốc repo |
+
+---
+
+## 12. Bước tiếp theo
+
+Theo thứ tự, và hai việc đầu cần **bạn** quyết:
+
+1. ❗**Xoá `login_api.txt` + `.env.debug.7z`, đổi mật khẩu QMV** ([§8](#❗việc-cần-bạn-làm-về-bảo-mật)).
+2. ❗**Quyết định phạm vi backtest** sau khi biết CafeF chỉ cho ~5 năm ([§5](#❗cafef-chỉ-lùi-tới-2022-01-13)): nhận 5 năm và ghi rõ giới hạn, hay lấy lịch sử sâu từ FireAnt?
+3. Cấp `DATABASE_URL`, chạy `ptkt migrate` → `--apply` → `db-status` → `backfill vn`. Đây cũng là lần đầu tầng ghi DB được kiểm chứng thật.
+4. **Phase 2 — engine KT06**: tự cài Ichimoku + ATR kèm **test bất biến no-look-ahead**, rồi đối chiếu đầu ra với project cũ trên cùng một ngày. Lý do phải tự viết thay vì port: `materials/stock-screener/app/src/ichimoku.py` so `chikou_span` với `close` **cùng dòng**, và nếu `pandas_ta` trả `ICS_26 = close.shift(-26)` thì mọi tín hiệu ở đó đang nhìn giá 26 phiên **trong tương lai**. Chi tiết: `memory/MEMORY.md`, section "bốn lỗi ⛔ không được port theo".

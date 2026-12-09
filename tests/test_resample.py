@@ -1,0 +1,135 @@
+"""Tests for the daily-to-weekly resample.
+
+The test that matters most is ``test_weekly_bar_never_contains_a_future_session``.
+KT06 gates entries on the weekly frame, so if a weekly bar is stamped earlier than
+the data inside it, every weekly indicator sees the future and the gate silently
+becomes an oracle. That failure leaves the row count unchanged, so only an explicit
+test catches it.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from ptkt.data.resample import to_weekly
+from ptkt.data.sources._common import daily_bar_ts
+
+
+def daily(days: list[tuple[date, float, float, float, float, float]], symbol: str = "AAA"):
+    return pd.DataFrame(
+        {
+            "market": "vn",
+            "symbol": symbol,
+            "interval": "1D",
+            "ts": [daily_bar_ts(day) for day, *_ in days],
+            "open": [row[1] for row in days],
+            "high": [row[2] for row in days],
+            "low": [row[3] for row in days],
+            "close": [row[4] for row in days],
+            "volume": [row[5] for row in days],
+        }
+    )
+
+
+# A full week: Monday 2026-12-07 through Friday 2026-12-11.
+FULL_WEEK = [
+    (date(2026, 12, 7), 10.0, 11.0, 9.5, 10.5, 100),
+    (date(2026, 12, 8), 10.5, 12.0, 10.0, 11.5, 200),
+    (date(2026, 12, 9), 11.5, 11.8, 10.8, 11.0, 150),
+    (date(2026, 12, 10), 11.0, 13.0, 10.9, 12.5, 300),
+    (date(2026, 12, 11), 12.5, 12.8, 12.0, 12.2, 250),
+]
+
+
+def test_weekly_bar_aggregates_the_week():
+    weekly = to_weekly(daily(FULL_WEEK))
+    assert len(weekly) == 1
+    bar = weekly.iloc[0]
+    assert bar["open"] == 10.0, "open is Monday's open"
+    assert bar["high"] == 13.0, "high is the week's maximum"
+    assert bar["low"] == 9.5, "low is the week's minimum"
+    assert bar["close"] == 12.2, "close is Friday's close"
+    assert bar["volume"] == 1000, "volume is the week's sum"
+    assert bar["interval"] == "1W"
+    assert bar["sessions"] == 5
+
+
+def test_weekly_bar_is_stamped_with_its_last_session():
+    weekly = to_weekly(daily(FULL_WEEK))
+    ts = weekly["ts"].iloc[0]
+    assert (ts.year, ts.month, ts.day) == (2026, 12, 11), "Friday, not Monday"
+
+
+def test_weekly_bar_never_contains_a_future_session():
+    """Every bar's timestamp must be >= every daily bar folded into it.
+
+    Stamping by the Monday would put a bar dated 2026-12-07 in possession of
+    Friday's close, which is look-ahead that no row count reveals.
+    """
+    frame = daily(FULL_WEEK)
+    weekly = to_weekly(frame)
+    for _, bar in weekly.iterrows():
+        contained = frame[
+            (frame["ts"] >= bar["ts"] - pd.Timedelta(days=6)) & (frame["ts"] <= bar["ts"])
+        ]
+        assert len(contained) == bar["sessions"]
+        assert contained["ts"].max() <= bar["ts"]
+
+
+def test_an_unfinished_week_is_marked_partial_and_grows():
+    """Mid-week the bar exists, is flagged, and holds only what has happened."""
+    through_wednesday = to_weekly(daily(FULL_WEEK[:3]))
+    assert len(through_wednesday) == 1
+    bar = through_wednesday.iloc[0]
+    assert bool(bar["partial"]) is True
+    assert bar["sessions"] == 3
+    assert bar["close"] == 11.0, "Wednesday's close, because Thursday has not happened"
+    assert (bar["ts"].month, bar["ts"].day) == (12, 9)
+
+    complete = to_weekly(daily(FULL_WEEK))
+    assert bool(complete.iloc[0]["partial"]) is False
+
+
+def test_partial_weeks_can_be_dropped_for_backtesting():
+    weekly = to_weekly(daily(FULL_WEEK[:3]), keep_partial=False)
+    assert weekly.empty
+
+
+def test_weeks_are_split_across_a_year_boundary():
+    """ISO week numbering keeps the boundary stable at New Year.
+
+    2026-12-31 is a Thursday in ISO week 53; 2027-01-04 is the Monday of week 1.
+    """
+    rows = [
+        (date(2026, 12, 31), 10.0, 10.0, 10.0, 10.0, 10),
+        (date(2027, 1, 4), 20.0, 20.0, 20.0, 20.0, 20),
+    ]
+    weekly = to_weekly(daily(rows))
+    assert len(weekly) == 2, "a December bar and a January bar, not one merged bar"
+    assert list(weekly["close"]) == [10.0, 20.0]
+
+
+def test_symbols_do_not_bleed_into_each_other():
+    frame = pd.concat([daily(FULL_WEEK, "AAA"), daily(FULL_WEEK, "BBB")], ignore_index=True)
+    weekly = to_weekly(frame)
+    assert len(weekly) == 2
+    assert set(weekly["symbol"]) == {"AAA", "BBB"}
+    assert all(weekly["volume"] == 1000), "each symbol keeps its own volume"
+
+
+def test_naive_timestamps_are_refused():
+    """A naive timestamp makes the week boundary depend on the server's locale."""
+    frame = daily(FULL_WEEK)
+    frame["ts"] = frame["ts"].dt.tz_localize(None)
+    with pytest.raises(ValueError, match="timezone"):
+        to_weekly(frame)
+
+
+def test_empty_input_gives_empty_output():
+    empty = pd.DataFrame(
+        columns=["market", "symbol", "interval", "ts", "open", "high", "low", "close", "volume"]
+    )
+    assert to_weekly(empty).empty

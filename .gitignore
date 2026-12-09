@@ -14,6 +14,16 @@
 *.key
 *.pem
 
+# Bí mật trong project cũ `materials/stock-screener` (khảo sát 2026-12-09).
+# 🔬 MEASURED: `login_api.txt` chứa `UserName=`, `Password=`, `ASP.NET_SessionId`
+# — một bản capture đăng nhập thật; `.env.debug.7z` là archive của các file env.
+# Cây đó đang untracked, nên nếu không có hai dòng dưới đây thì một lệnh
+# `git add -A` sẽ stage cả hai file.
+# ⚠️ Đây chỉ là chặn ở git. Hai file vẫn nằm trên đĩa — xoá chúng và đổi mật khẩu
+# QMV là quyết định của người, xem Follow-up trong session log 20261209-1615.
+materials/stock-screener/login_api.txt
+materials/stock-screener/.env.debug.7z
+
 # Python
 __pycache__/
 *.py[cod]
@@ -25,3 +35,4 @@ venv/
 # OS và editor
 Thumbs.db
 .DS_Store
+/materials/stock-screener
