@@ -32,6 +32,13 @@ venv/
 .pytest_cache/
 *.egg-info/
 
+# Deploy — mỗi máy một kiểu
+# `deploy/docker-compose.override.yml.example` ĐƯỢC commit; bản copy thì không,
+# vì nó là cấu hình riêng của một máy (ví dụ publish 5432 ra loopback).
+deploy/docker-compose.override.yml
+# Thư mục backup do deploy/backup.sh sinh ra — có thể chứa dữ liệu thật.
+backups/
+
 # OS và editor
 Thumbs.db
 .DS_Store

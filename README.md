@@ -32,6 +32,8 @@ ptkt backfill vn                 # nạp toàn bộ lịch sử CafeF (~1.270 ph
 - **`migrate --apply` cũng tự chạy `init-db` trước**, nên nếu bạn chạy nó thì ⛔ không cần gọi `init-db` riêng. Lệnh `init-db` tồn tại để bạn **xem** trạng thái schema mà ⛔ chưa chạm vào migration nào.
 - `migrate --apply` phải xong **trước** `ingest`/`backfill`. Lý do ở [§3c](#3c-❗retention-policy-300-ngày).
 
+⛔ **Chưa có TimescaleDB?** Dùng Docker: `make image` → `make up` → `make init`. Xem [§3b](#3b-nếu-muốn-dựng-mới-bằng-docker). ⚠️ Đường Docker **chưa từng được chạy lần nào** ([§7](#7-cái-gì-đã-chạy-cái-gì-chưa)).
+
 ---
 
 ## 1. Yêu cầu
@@ -41,6 +43,8 @@ ptkt backfill vn                 # nạp toàn bộ lịch sử CafeF (~1.270 ph
 | Python | **3.11** | 🔬 Đã kiểm trên 3.11.9. ⛔ Không dùng 3.14: các package dữ liệu chưa chắc có wheel. `pyproject.toml` giới hạn `>=3.11,<3.13` |
 | PostgreSQL + TimescaleDB | **2.24 / pg17** | Phiên bản project cũ của bạn đang chạy. Bảng `ohlcv` là hypertable |
 | Mạng ra ngoài | | Để tải zip từ `cafef1.mediacdn.vn`. ⛔ Không cần API key, ⛔ không cần đăng nhập |
+| Docker Compose | **v2** | Chỉ khi dùng `deploy/`. ⛔ **Không** dùng `docker-compose` v1 của distro: nó ⛔ không có `depends_on.condition` và `profiles`. Kiểm bằng `docker compose version` |
+| VPS (khi deploy) | 2 vCPU / 4–8 GB / 40–80 GB | Định cỡ đầy đủ: [`docs/server-sizing.md`](docs/server-sizing.md) |
 
 ⛔ **Không cần `vnstock`.** PyPI đã xoá hẳn package đó (🔬 đo 2026-12-07) và hệ này dùng CafeF thay thế. Nếu bạn thấy tài liệu cũ nào nhắc `vnstock`, nó đã lạc hậu.
 
@@ -101,46 +105,36 @@ Chỉ cần trỏ `DATABASE_URL` vào đó. Nếu nó là DB của project cũ `
 
 ### 3b. Nếu muốn dựng mới bằng Docker
 
-Chưa có `deploy/docker-compose.yml` (đó là Phase 8). Tạm thời dùng file này:
+Dùng `deploy/docker-compose.yml`. ⚠️ **Nó chưa từng được chạy** — xem [§7](#7-cái-gì-đã-chạy-cái-gì-chưa).
 
-```yaml
-# docker-compose.yml
-services:
-  db:
-    image: timescale/timescaledb:2.24.0-pg17
-    container_name: ptkt-timescale
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: thay-doi-mat-khau-nay
-      POSTGRES_DB: stockdata
-      PGDATA: /var/lib/postgresql/data/pgdata
-    ports:
-      - "5432:5432"
-    volumes:
-      - ./timescale_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d stockdata"]
-      interval: 5s
-      retries: 10
+Điền bốn key vào `.env` trước. ⭐ Chúng phải **khớp nhau**, và trong Docker host là **`db`** (tên service), ⛔ **không** phải `localhost`:
+
+```conf
+POSTGRES_USER=...
+POSTGRES_PASSWORD=...
+POSTGRES_DB=...
+DATABASE_URL=postgresql+psycopg://<POSTGRES_USER>:<POSTGRES_PASSWORD>@db:5432/<POSTGRES_DB>
 ```
 
 ```bash
-docker compose up -d
-docker compose logs -f db          # đợi tới khi thấy "database system is ready"
+make image     # build image ptkt, và tự kiểm 3 file migration .sql đã vào bản install
+make up        # TimescaleDB, đợi tới khi healthcheck xanh
+make init      # dựng schema
 ```
 
-Rồi trong `.env`:
+⭐ `make up` ⛔ **không** publish 5432 ra ngoài — database chỉ tới được từ trong network của compose. Cần kết nối từ máy khác (backfill FireAnt) thì đi SSH tunnel: [`docs/deployment.md`](docs/deployment.md) §3.
 
-```conf
-DATABASE_URL=postgresql+psycopg://postgres:thay-doi-mat-khau-nay@localhost:5432/stockdata
-```
+Thứ tự đầy đủ kèm tiêu chí từng bước, và cách gỡ khi healthcheck ⛔ không xanh: [`docs/deployment.md`](docs/deployment.md) §2. Mua server nào và tune PostgreSQL thế nào: [`docs/server-sizing.md`](docs/server-sizing.md).
 
-Và dựng schema:
+<details>
+<summary>Nếu bạn đã có TimescaleDB riêng, ⛔ không qua Docker</summary>
+
+Trỏ `DATABASE_URL` vào nó rồi dựng schema trực tiếp:
 
 ```bash
 ptkt init-db
 ```
+</details>
 
 ```
 Schema
@@ -346,7 +340,22 @@ Thay vào đó mọi câu lệnh SQL do SQLAlchemy sinh đã được **compile*
 
 ⇒ **Lần đầu bạn chạy `ptkt init-db` là lần đầu đoạn code đó gặp một database thật.** Hãy chạy `ptkt migrate` (dry-run) trước để đọc SQL, và nếu DB đang chứa dữ liệu quý thì `pg_dump` trước đã.
 
-Danh sách đầy đủ các điểm chưa xác minh: session log mới nhất trong `memory/sessions/`, mục **Chưa xác minh / chưa làm**. Lộ trình mở từng điểm đó: [`docs/rollout-plan.md`](docs/rollout-plan.md), cổng **G1**.
+### ❗Và toàn bộ `deploy/` cũng chưa từng chạy
+
+🔬 **MEASURED** 2026-12-10: `command -v docker` → **rỗng**. ⇒ `deploy/Dockerfile` **chưa từng được build**, `deploy/docker-compose.yml` **chưa từng được `up`**, `.dockerignore` **chưa từng được Docker đọc**, systemd unit **chưa từng được install**, `deploy/backup.sh` **chưa từng chạy**. Mọi con số về RAM/đĩa của PostgreSQL trong [`docs/server-sizing.md`](docs/server-sizing.md) là **tính toán**, ⛔ không phải đo.
+
+Cái **đã** kiểm được, và chỉ có thế:
+
+| ✅ Đã kiểm | Bằng cách nào |
+|---|---|
+| Ba file migration `.sql` **được đóng gói** vào bản install | 🔬 `setuptools build_py`: **0 → 3** sau khi thêm `package-data` vào `pyproject.toml`. ❗Trước đó là **0**, nghĩa là `ptkt migrate` sẽ raise trong mọi image build bằng `pip install .` — lỗi vô hình trên máy này vì máy này dùng `pip install -e .` |
+| `deploy/docker-compose.yml` parse được và thoả một bộ bất biến | `tests/test_deploy.py`, parse bằng PyYAML ⛔ không grep chuỗi |
+| Dockerfile: `python:3.11-slim`, non-root, `ENTRYPOINT ["ptkt"]`, ⛔ không `COPY .env` | `tests/test_deploy.py` |
+| `.dockerignore` loại `.env`, `materials/`, `.venv/`, `.git/`, `*.7z` | `tests/test_deploy.py` |
+
+⇒ Lượt 2026-12-10 chuyển cổng **G1** từ *"chưa có artifact để thử"* sang *"có artifact, chờ một máy có Docker"*. ⛔ **Nó không mở cổng.**
+
+Danh sách đầy đủ các điểm chưa xác minh: session log mới nhất trong `memory/sessions/`, mục **Chưa xác minh / chưa làm**. Lộ trình mở từng điểm đó: [`docs/rollout-plan.md`](docs/rollout-plan.md), cổng **G1**. Thứ tự lệnh để mở: [`docs/deployment.md`](docs/deployment.md) §2.
 
 ---
 
@@ -412,10 +421,20 @@ ptkt/
     sources/
       vn_cafef.py              # ⭐ nguồn chính
       _common.py               # quy ước timestamp, enumerate ngày
-tests/                         # 168 test, ⛔ không cần DB
+tests/                         # 207 test, ⛔ không cần DB và ⛔ không cần Docker
+deploy/                        # ⚠️ chưa từng được build hay chạy
+  Dockerfile                   # multi-stage, python:3.11-slim, non-root
+  docker-compose.yml           # db + ptkt; bot/scheduler nằm sau profiles
+  docker-compose.override.yml.example   # mở 5432 ra 127.0.0.1 cho SSH tunnel
+  backup.sh                    # pg_dump -Fc, giữ 7 bản
+  systemd/                     # ptkt.service + ptkt-backup.{service,timer}
+Makefile                       # make image / up / init / migrate / status / ingest
+.dockerignore                  # ⭐ loại .env và materials/ khỏi build context
 docs/
   methodology-mapping.md       # ⭐ hợp đồng giữa code và giáo trình
   rollout-plan.md              # ⭐ lộ trình tới khi bot sống trên VPS
+  server-sizing.md             # mua server nào, cài gì, tune gì
+  deployment.md                # runbook: chạy lệnh nào, fail thì làm gì
 memory/
   MEMORY.md                    # ⭐ dữ kiện bền; đọc file này trước
   sessions/                    # log từng lượt làm việc, kèm mục "Chưa xác minh"
@@ -448,9 +467,9 @@ Ba file nên đọc trước khi sửa bất cứ thứ gì:
 
 ## 12. Bước tiếp theo
 
-⭐ **Lộ trình đầy đủ tới khi bot sống trên VPS nằm ở [`docs/rollout-plan.md`](docs/rollout-plan.md)** — ba cổng chặn, Phase 2→10, kế hoạch deploy, và những gì cần **bạn** quyết. Mục này chỉ là bốn việc kế tiếp:
+⭐ **Lộ trình đầy đủ tới khi bot sống trên VPS nằm ở [`docs/rollout-plan.md`](docs/rollout-plan.md)** — ba cổng chặn, Phase 2→10, và những gì cần **bạn** quyết. Hai tài liệu triển khai đi kèm: [`docs/server-sizing.md`](docs/server-sizing.md) (mua server nào, cài gì, tune gì) và [`docs/deployment.md`](docs/deployment.md) (chạy lệnh nào, fail thì làm gì). Mục này chỉ là bốn việc kế tiếp:
 
 1. ❗**Xoá `login_api.txt` + `.env.debug.7z`, đổi mật khẩu QMV** ([§8](#❗việc-cần-bạn-làm-về-bảo-mật)).
 2. ❗**Quyết định phạm vi backtest** sau khi biết CafeF chỉ cho ~5 năm ([§5](#❗cafef-chỉ-lùi-tới-2022-01-13)): nhận 5 năm và ghi rõ giới hạn, hay lấy lịch sử sâu từ FireAnt?
-3. Cấp `DATABASE_URL`, chạy `ptkt init-db` → `migrate --apply` → `db-status` → `backfill vn`. Đây là **cổng G1** của lộ trình, và là lần đầu tầng ghi DB được kiểm chứng thật.
+3. ⭐ **Mở cổng G1** trên một máy có Docker: `make image` → `make up` → `make smoke` → `make init` → `make migrate-apply` → `make status` → `make ingest`. Thứ tự đầy đủ kèm tiêu chí từng bước ở [`docs/deployment.md`](docs/deployment.md) §2; định cỡ VPS ở [`docs/server-sizing.md`](docs/server-sizing.md). Đây là lần đầu **cả** tầng ghi DB **và** toàn bộ `deploy/` được kiểm chứng thật.
 4. **Phase 2 — engine KT06**: tự cài Ichimoku + ATR kèm **test bất biến no-look-ahead** (**cổng G2**), rồi đối chiếu đầu ra với project cũ trên cùng một ngày. Lý do phải tự viết thay vì port: `materials/stock-screener/app/src/ichimoku.py` so `chikou_span` với `close` **cùng dòng**, và nếu `pandas_ta` trả `ICS_26 = close.shift(-26)` thì mọi tín hiệu ở đó đang nhìn giá 26 phiên **trong tương lai**. Chi tiết: `memory/MEMORY.md`, section "bốn lỗi ⛔ không được port theo".

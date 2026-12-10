@@ -1,0 +1,62 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Docker build context. Pinned by tests/test_deploy.py.
+#
+# ⭐⭐ The first reason for this file is NOT image size. It is that `.gitignore`
+# does NOT apply to a Docker build context. Two files on this disk hold real
+# credentials -- materials/stock-screener/login_api.txt (a captured login with
+# UserName=, Password= and ASP.NET_SessionId) and
+# materials/stock-screener/.env.debug.7z (an archive of env files) -- and git
+# refuses them only because .gitignore says so. `docker build` does not read
+# .gitignore. Without the `materials/` and `.env` lines below, those secrets are
+# copied into the build context and can end up baked into an image layer, and an
+# image is far more likely to be pushed to a registry than this repo is to be
+# pushed anywhere.
+#
+# The second reason is size: measured 2026-12-10, the context without this file
+# is 275 MB (.venv 207, materials 36, .git 32) against roughly 3 MB of actual
+# source. Every byte of that is uploaded to the Docker daemon on every build.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ⭐ Secrets. Never in an image. AGENTS.md §5.
+.env
+.env.local
+*.key
+*.pem
+*.7z
+
+# ⭐ The course documents and the earlier projects. 36 MB, and two of those files
+# hold live credentials (see the header above).
+materials/
+
+# Not needed to build or run, and the largest two entries in the context.
+.venv/
+venv/
+.git/
+.gitignore
+
+# Build and test leftovers. A host .venv or __pycache__ built for Windows is
+# actively wrong inside a Linux image.
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Project memory and prose. Read by people and agents, never by the running
+# program. AGENTS.md §3.1 keeps them in git; they do not belong in an image.
+memory/
+docs/
+*.md
+!README.md
+
+# Local database data directory, if anyone ever bind-mounts one here.
+timescale_data/
+timescaledb/
+
+# Editor and OS noise.
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

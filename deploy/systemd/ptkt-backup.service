@@ -1,0 +1,38 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# One pg_dump run. Started by ptkt-backup.timer, not enabled on its own.
+#
+# ⚠️ UNVERIFIED as of 2026-12-10: never installed, never run.
+#
+# Install (on the VPS, as root):
+#     cp deploy/systemd/ptkt-backup.service deploy/systemd/ptkt-backup.timer /etc/systemd/system/
+#     systemctl daemon-reload
+#     systemctl enable --now ptkt-backup.timer
+#     systemctl start ptkt-backup.service    # ⭐ run it once by hand first
+#
+# ⭐ Run it by hand once before trusting the timer. A backup job whose first
+# real execution is unattended at 02:40 is a backup job nobody has tested.
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=ptkt database backup (pg_dump)
+Documentation=file:///opt/ptkt/docs/deployment.md
+Requires=docker.service
+After=docker.service ptkt.service
+
+[Service]
+Type=oneshot
+
+# ❗Edit to match the deployment, same as ptkt.service.
+WorkingDirectory=/opt/ptkt
+User=ptkt
+
+ExecStart=/opt/ptkt/deploy/backup.sh
+
+# A dump of a few hundred MB on a cheap VPS disk is not instant.
+TimeoutStartSec=1800
+
+# Failures have to be visible. journald keeps the output; docs/deployment.md
+# explains how to check, and Phase 8 should route it to the Telegram DM channel
+# along with the other operational alerts.
+StandardOutput=journal
+StandardError=journal

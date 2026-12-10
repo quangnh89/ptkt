@@ -1,0 +1,194 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# ptkt, single host: TimescaleDB and the application on one VPS.
+# Pinned by tests/test_deploy.py. Sizing: docs/server-sizing.md.
+# Runbook: docs/deployment.md.
+#
+# ⚠️ UNVERIFIED as of 2026-12-10: this file has never been run. There is no
+# docker on the development machine, so nothing here has been observed working.
+# Running it is gate G1 (docs/rollout-plan.md §2).
+#
+# Run it from the repository root, which is also the build context:
+#     docker compose -f deploy/docker-compose.yml up -d
+# or `make up`. Relative paths below (`..`, `../.env`) resolve against THIS
+# file's directory, which is why the context is `..`.
+#
+# Requires Docker Compose v2: `depends_on.condition` and `profiles` do not exist
+# in the v1 python implementation that Debian and Ubuntu still ship as
+# `docker-compose`.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: ptkt
+
+# ⭐ One place for the pieces every ptkt service repeats. Changing the log cap
+# or the env file here changes it for all of them.
+x-ptkt-common: &ptkt-common
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: ptkt:local
+  # Secrets never live in this file -- it is committed. They arrive from .env,
+  # which is gitignored and should be chmod 600 on the VPS. AGENTS.md §5.
+  env_file:
+    - ../.env
+  environment:
+    # UTC in the container; the market calendar is reached only through
+    # LOCAL_TZ, which comes from .env. A container already set to ICT would
+    # hide timezone bugs rather than expose them.
+    TZ: UTC
+  depends_on:
+    db:
+      # ❗`condition: service_healthy`, not the bare list form.
+      # materials/stock-screener/docker-compose.yml writes `depends_on: - db`,
+      # which waits only for the container to be *created* -- the application
+      # then races PostgreSQL's startup and fails its first connection. Two
+      # other services in that file have no depends_on at all.
+      condition: service_healthy
+  logging:
+    # ❗Docker's json-file driver is unbounded by default. On a 40 GB VPS a
+    # chatty container fills the disk, and a full disk stops PostgreSQL. The
+    # old compose file sets no limit anywhere.
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  db:
+    # Pinned tag, ⛔ never `latest`: the schema and the migration guards were
+    # written against this version, and `remove_retention_policy` /
+    # `decompress_chunk` behaviour is what migrations 001 and 002 depend on.
+    # Same version the earlier project runs.
+    image: timescale/timescaledb:2.24.0-pg17
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      # ⭐ These three come from .env and have no default here on purpose
+      # (AGENTS.md §5: never invent a value for a required key). If
+      # POSTGRES_PASSWORD is empty the container refuses to initialise with
+      # "Database is uninitialized and superuser password is not specified" --
+      # a loud failure, which is the wanted outcome.
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      # ⭐ Checksums can only be turned on at initdb time; switching later means
+      # dumping and reloading the whole database. On a cheap VPS, silent disk
+      # corruption that nobody notices is worse than the few percent of write
+      # overhead this costs.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    # ⛔ No `ports:`. 5432 is reachable only on this compose network.
+    # ⭐⭐ Never publish PostgreSQL to the Internet. To reach it from a Windows
+    # machine (the FireAnt backfill), copy
+    # docker-compose.override.yml.example -- it binds 127.0.0.1 only -- and
+    # tunnel over SSH. docs/deployment.md has the command.
+    volumes:
+      # ⭐ A named volume, not a bind mount. A bind mount ties the data
+      # directory to a host uid, which is exactly the trap
+      # materials/kt06/screener/db/docker-compose.yml walked into -- its
+      # `# chown -R 5050:5050 database/pgadmin` comment is the scar.
+      - pgdata:/var/lib/postgresql/data
+    # Tuning for a 4 GB VPS. Values and reasoning: docs/server-sizing.md §A5.
+    # For 8 GB raise shared_buffers to 2GB, effective_cache_size to 5GB,
+    # work_mem to 32MB, maintenance_work_mem to 512MB, max_wal_size to 2GB and
+    # timescaledb.max_background_workers to 8.
+    # Set here rather than in a mounted postgresql.conf so the values are
+    # visible in a committed file and there is no file ownership to get wrong.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - max_connections=25
+      - -c
+      - max_wal_size=1GB
+      - -c
+      - wal_compression=on
+      - -c
+      - max_worker_processes=4
+      - -c
+      - max_parallel_workers=2
+      - -c
+      - timescaledb.max_background_workers=4
+      - -c
+      - timezone=UTC
+    healthcheck:
+      # ⭐ Credentials come from the environment, ⛔ not hardcoded. The earlier
+      # project wrote `pg_isready --username=stockadmin --dbname=stockdata`,
+      # which silently reports unhealthy forever if either value changes.
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\" -q"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      # First start runs initdb and the TimescaleDB extension setup; without a
+      # start period the container is marked unhealthy before it ever finishes.
+      start_period: 60s
+    # Postgres parallel workers allocate in /dev/shm, and Docker's 64 MB default
+    # produces "could not resize shared memory segment" under a parallel scan.
+    shm_size: 256mb
+    # Long enough for a clean shutdown. A SIGKILL leaves the cluster to recover
+    # from WAL on the next start.
+    stop_grace_period: 1m
+    # ⛔ No mem_limit on the database, on purpose. Capping a PostgreSQL cgroup
+    # makes the kernel kill backends inside it instead of letting the server
+    # manage its own buffers; the application containers are capped instead.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # One-shot CLI. Used as `docker compose run --rm ptkt <args>`, which is what
+  # every `make` target below the image does.
+  # Behind a profile so `docker compose up -d` brings up only the database and
+  # does not leave an exited container sitting in `docker compose ps`.
+  ptkt:
+    <<: *ptkt-common
+    profiles: ["cli"]
+    restart: "no"
+    # Headroom over the measured whole-market peak (482.5 MB on 2026-12-10,
+    # docs/server-sizing.md). ⭐ The cap matters: on a 4 GB host an unbounded
+    # scan that grows can make the kernel's OOM killer pick PostgreSQL.
+    mem_limit: 1g
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # ⛔ The two services below call commands that DO NOT EXIST yet: `ptkt bot`
+  # and `ptkt schedule` both exit 2 today (ptkt/cli.py refuses to pretend).
+  # They are declared now so the deployment shape is reviewable, and they sit
+  # behind `profiles: ["prod"]` so nothing starts them by accident --
+  # `docker compose up -d` ignores them entirely. Phase 6 and Phase 8,
+  # docs/rollout-plan.md.
+  # ─────────────────────────────────────────────────────────────────────────
+
+  bot:
+    <<: *ptkt-common
+    profiles: ["prod"]
+    command: ["bot"]
+    restart: unless-stopped
+    mem_limit: 512m
+    # ⚠️ Placeholder. A bot that dies quietly is the failure mode that matters,
+    # and `ptkt bot` has no liveness surface yet. Phase 6 has to give it one --
+    # a touched file or a status command -- and this has to be replaced with a
+    # check that actually fails when long polling has stopped.
+    healthcheck:
+      test: ["CMD", "ptkt", "--version"]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  scheduler:
+    <<: *ptkt-common
+    profiles: ["prod"]
+    command: ["schedule"]
+    restart: unless-stopped
+    # Ingest plus a whole-market scan can run in the same tick.
+    mem_limit: 1g
+
+volumes:
+  pgdata:
+    name: ptkt_pgdata

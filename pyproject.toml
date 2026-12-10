@@ -13,16 +13,29 @@ dependencies = [
     "pandas>=2.2",
     "numpy>=1.26,<3",
     "SQLAlchemy>=2.0.44",
+    # psycopg is never imported by name: SQLAlchemy loads it from the
+    # `postgresql+psycopg://` URL. It is still required at runtime.
     "psycopg[binary]>=3.2.12",
     "python-dotenv>=1.2.1",
     # Sources
-    "ccxt>=4.4",
     "requests>=2.32.5",
     # CLI / UX
     "typer>=0.15",
     "rich>=13.9",
-    "tqdm>=4.67.1",
 ]
+#
+# Deliberately NOT here: `ccxt` and `tqdm`.
+#
+# Measured 2026-12-10: no module under ptkt/ or tests/ imports either one, yet
+# ccxt alone is 39 MB of the 189 MB site-packages tree, which every container
+# image would carry. ccxt moved to the `crypto` extra below, because the crypto
+# market is Phase 10 (docs/rollout-plan.md) and nothing before it needs an
+# exchange client. tqdm was dropped outright: `rich` already draws progress and
+# is already a dependency.
+#
+# If a future turn needs either back in the core list, that is a decision to
+# make on purpose -- tests/test_packaging.py pins the current state so the
+# change cannot happen by accident.
 
 [project.optional-dependencies]
 # There is deliberately no `vnstock` extra.
@@ -41,10 +54,19 @@ bot = [
     "APScheduler>=3.11",
     "anthropic>=0.40",
 ]
+# Phase 10 only (crypto parity). Nothing in ptkt/ imports ccxt today.
+crypto = [
+    "ccxt>=4.4",
+]
 dev = [
     "pytest>=8.3",
     "pytest-cov>=6.0",
     "ruff>=0.8",
+    # PyYAML is a test dependency, not a runtime one: tests/test_deploy.py
+    # parses deploy/docker-compose.yml. The deploy artifacts cannot be built or
+    # run on the development machine (no docker), so parsing the file is the
+    # only mechanical check available on it.
+    "PyYAML>=6.0",
 ]
 
 [project.scripts]
@@ -52,6 +74,16 @@ ptkt = "ptkt.cli:app"
 
 [tool.setuptools.packages.find]
 include = ["ptkt*"]
+
+# The migration files are read at runtime through
+# `importlib.resources.files("ptkt.data.migrations")` (ptkt/data/db.py), so they
+# have to travel inside the installed package. Without this block setuptools
+# ships only *.py: measured 2026-12-10 on the unfixed tree, `build_py` packaged
+# 0 .sql files out of 11, which means `ptkt migrate` raises in any image built
+# with `pip install .`. The bug stayed invisible here because the development
+# machine uses `pip install -e .`, where the files are read from the source tree.
+[tool.setuptools.package-data]
+"ptkt.data.migrations" = ["*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

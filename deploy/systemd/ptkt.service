@@ -1,0 +1,50 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Bring the ptkt stack up at boot, and take it down on shutdown.
+#
+# ⚠️ UNVERIFIED as of 2026-12-10: never installed, never started.
+#
+# Install (on the VPS, as root):
+#     cp deploy/systemd/ptkt.service /etc/systemd/system/
+#     # edit WorkingDirectory and User below to match the real checkout
+#     systemctl daemon-reload
+#     systemctl enable --now ptkt.service
+#
+# ⭐ `restart: unless-stopped` in docker-compose.yml already survives a daemon
+# restart. This unit exists for the other half: ordering after docker.service at
+# boot, and giving `systemctl status ptkt` a single answer for "is the stack
+# meant to be running".
+#
+# ⛔ This unit does NOT start the bot or the scheduler. They sit behind the
+# `prod` profile and call commands that do not exist yet (Phase 6/8,
+# docs/rollout-plan.md). When they do exist, add `--profile prod` to the
+# ExecStart line below.
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=ptkt stack (TimescaleDB + ptkt)
+Documentation=file:///opt/ptkt/docs/deployment.md
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+
+# ❗Edit these two to match the deployment. There is deliberately no guess here:
+# the path depends on where the repository was cloned, and the user has to be
+# one that is in the `docker` group.
+WorkingDirectory=/opt/ptkt
+User=ptkt
+
+# compose reads ../.env relative to the compose file, so the working directory
+# above is what makes this resolve.
+ExecStart=/usr/bin/docker compose -f deploy/docker-compose.yml up -d --remove-orphans
+ExecStop=/usr/bin/docker compose -f deploy/docker-compose.yml down
+
+# Pulling images and running initdb on a first boot takes a while; the default
+# 90 s timeout would call that a failure.
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,28 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Daily database backup.
+#
+# ⚠️ UNVERIFIED as of 2026-12-10: never installed.
+#
+# ⭐ Why this timer has a concrete hour while there is NO timer for `ingest`:
+# the backup hour is a free choice -- any quiet hour works, and 02:40 UTC is
+# 09:40 ICT, after the market has opened and well after any overnight ingest.
+# The ingest hour is NOT a free choice: it depends on when CafeF publishes the
+# session archive, which has never been measured (docs/rollout-plan.md §5.1,
+# docs/server-sizing.md §A8). ⛔ Guessing that hour would mean a scheduler that
+# silently fetches nothing, so no ingest timer is shipped at all.
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=Daily ptkt database backup
+Documentation=file:///opt/ptkt/docs/deployment.md
+
+[Timer]
+OnCalendar=*-*-* 02:40:00 UTC
+# Catch up after a reboot or a shutdown that spanned the scheduled time.
+Persistent=true
+# Spread the start so a dump never lands exactly on another cron minute.
+RandomizedDelaySec=300
+Unit=ptkt-backup.service
+
+[Install]
+WantedBy=timers.target

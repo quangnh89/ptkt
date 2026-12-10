@@ -38,6 +38,10 @@ Những lựa chọn này ⛔ không suy ra được từ code, và chúng đị
 | Phạm vi kế hoạch được yêu cầu | **Lộ trình đầy đủ Phase 2→10** tới khi bot Telegram sống trên VPS |
 | Xử lý phát hiện của code review | **Sửa tất cả**, từ P0 tới P3 |
 | Nơi lưu lộ trình | ⭐ **`docs/rollout-plan.md`, trong repo** |
+| Mức Docker hoá | **Artifact chạy được + tài liệu** — ⛔ không phải tài liệu suông |
+| Vị trí database khi deploy | **Cùng VPS, trong Docker** ⇒ app và PostgreSQL **chia nhau** RAM, nên phải tune, ⛔ không để mặc định |
+| Vùng VPS | **Việt Nam** (gần CDN CafeF) |
+| Phạm vi định cỡ | **VN + watchlist QMV ~50 mã** ⇒ `qmv_bar` ≈ 263 MB thay vì 6,53 GB (chênh **25×**) |
 
 ⭐ **Sửa tại chỗ 2026-12-10: `docs/rollout-plan.md` giờ là nguồn chân lý cho lộ trình.** Section này trước đây trỏ tới `C:\Users\quangnh14\.claude\plans\t-i-mu-n-thi-t-k-lexical-piglet.md`. ⚠️ File đó **nằm ngoài repo** nên ⛔ không survive một bản clone ⇒ nó ⛔ **không còn** là nguồn chân lý, chỉ là lịch sử của một session. Ba chỗ nội dung đã khác bản cũ, ghi ở `docs/rollout-plan.md` §7.
 
@@ -115,7 +119,11 @@ Trả về mỗi phiên một bản ghi (~150 trường): dòng tiền (`Tienvao
 
 ❗**`materials/stock-screener/login_api.txt` chứa capture đăng nhập thật** (`UserName=`, `Password=`, `ASP.NET_SessionId`), và `.env.debug.7z` là archive của các file env. 🔬 **MEASURED** 2026-12-09: cây đó **untracked** (`git ls-files` = 0 file) và `.gitignore` của project cũ ⛔ không loại `*.txt`/`*.7z` ⇒ một lệnh `git add -A` sẽ stage cả hai.
 
-⭐ **Sửa tại chỗ 2026-12-10** (dữ kiện cũ nêu "dòng 24–25" đã lệch): 🔬 **MEASURED** `git check-ignore -v` trả **`.gitignore:38`** cho cả hai file — giờ có **ba** luật, hai luật hẹp ở dòng 24–25 và một luật `/materials/stock-screener` ở dòng 38 loại **cả cây**. Luật cuối thắng, nên bảo vệ **mạnh hơn** trước, ⛔ không yếu hơn. ⚠️ Dòng 38 nằm dưới tiêu đề `# OS và editor`, tức là đặt sai chỗ — vô hại nhưng gây nhầm khi đọc.
+⭐ **Sửa tại chỗ 2026-12-10:** 🔬 **MEASURED** `git check-ignore -v` trả luật **`/materials/stock-screener`** cho cả hai file — luật đó loại **cả cây**, nên bảo vệ **mạnh hơn** hai luật hẹp theo tên file, ⛔ không yếu hơn. ⚠️ Nó nằm dưới tiêu đề `# OS và editor`, tức đặt sai chỗ — vô hại nhưng gây nhầm khi đọc.
+
+⚠️ **⛔ Đừng ghi số dòng của `.gitignore` vào đây.** Dữ kiện này đã sai **hai lần** vì đúng lý do đó: ghi "dòng 24–25" rồi đo lại thành 38, ghi 38 rồi thành **45** khi lượt sau thêm vài dòng vào `.gitignore`. ⇒ Nêu **nội dung luật**, và kiểm bằng `git check-ignore -v <file>`, ⛔ không nêu số dòng.
+
+⭐⭐ **Và một lớp bảo vệ nữa, 2026-12-10: `.gitignore` ⛔ KHÔNG áp dụng cho build context của Docker.** `docker build` ⛔ không đọc file đó, nên hai file credential này sẽ đi thẳng vào một layer của image. ⇒ `.dockerignore` loại `materials/` và `.env` là một luật **bảo mật**, ⛔ không phải tối ưu cỡ. Ghim bởi `tests/test_deploy.py`.
 
 ⚠️ **Hai file vẫn nằm trên đĩa** — xoá chúng và **đổi mật khẩu QMV** là quyết định của người.
 
@@ -198,6 +206,68 @@ Dữ kiện này ⛔ không suy ra được từ code hiện tại, vì code hi�
 
 ---
 
+## ❗File migration `.sql` từng KHÔNG được đóng gói — lỗi chỉ hiện ra trong container
+
+Cùng họ với section trên, và cũng là dữ kiện ⛔ không suy ra được từ code hiện tại vì code hiện tại đã đúng.
+
+🔬 **MEASURED** 2026-12-10 trên cây code trước khi sửa, bằng `setuptools build_py`:
+
+```
+so file .sql duoc dong goi: 0
+tong so file: 11
+```
+
+| Dữ kiện | Nguồn |
+|---|---|
+| `db.migration_sql()` đọc file qua `importlib.resources.files("ptkt.data.migrations")` | `ptkt/data/db.py` |
+| Ba file `.sql` là **toàn bộ** file không-`.py` trong package | 🔬 liệt kê |
+| `pyproject.toml` ⛔ không khai `package-data` / `include-package-data`, ⛔ không có `MANIFEST.in` | file đó, trước 2026-12-10 |
+| `ptkt.egg-info/SOURCES.txt` chứa **0** dòng `.sql` | 🔬 `grep -c` |
+
+⇒ Trong mọi image build bằng `pip install .`, **`ptkt migrate` raise** vì ⛔ không tìm thấy file SQL. Nghĩa là `deploy/` sẽ không bao giờ mở được cổng G1.
+
+❗**Vì sao vô hình:** máy dev dùng `pip install -e .`, nơi `importlib.resources` đọc **thẳng từ source tree**. ⇒ ⭐ **Một lớp lỗi riêng: thứ chỉ sai ở bản install không-editable.** Test chạy trên máy dev ⛔ không bao giờ thấy nó, bất kể viết bao nhiêu test.
+
+⇒ Ba hệ quả **sống trong repo**, ⛔ đừng "dọn":
+
+1. `pyproject.toml` có `[tool.setuptools.package-data]` với `"ptkt.data.migrations" = ["*.sql"]`. 🔬 Sau khi thêm: **0 → 3**.
+2. `deploy/Dockerfile` có một bước **tự kiểm lúc build**: so số file `.sql` trong source tree với số file trong bản install, ⛔ không hardcode con số 3 (thêm `004_*.sql` thì vẫn đúng).
+3. `tests/test_packaging.py` ghim cả khai báo `package-data` lẫn đường đọc qua `importlib`.
+
+⭐ **Và `ccxt` + `tqdm` bị bỏ khỏi dependency lõi cùng lượt đó.** 🔬 ⛔ Không file nào trong `ptkt/` hay `tests/` import hai thứ này, nhưng `ccxt` là **39 MB** trong 189 MB `site-packages` ⇒ mỗi image mang thêm 39 MB cho code chưa tồn tại. `ccxt` chuyển sang extra `crypto` (Phase 10 mới cần), `tqdm` bỏ hẳn (`rich` đã có progress). ⚠️ `psycopg` **vẫn phải ở lõi** dù ⛔ không ai import nó: SQLAlchemy nạp nó từ URL `postgresql+psycopg://`.
+
+---
+
+## Định cỡ server và Docker hoá
+
+Con số đầy đủ: `docs/server-sizing.md`. Runbook: `docs/deployment.md`. Đây chỉ là những dữ kiện mà một session sau cần **mà ⛔ không phải mở file**:
+
+🔬 **MEASURED** 2026-12-10, Windows 11 / Python 3.11.9:
+
+| Dữ kiện | Số |
+|---|---|
+| ⭐ Sàn RAM của **mọi** lệnh `ptkt` (sau `import ptkt.cli`) | **88,6 MB** |
+| ⭐ Đỉnh RAM của `scan` toàn thị trường (1.274 mã × 1.270 phiên = 1,62 M bar) | **482,5 MB** |
+| Ichimoku 3 đường toàn thị trường, **1 core** | **0,59 s** ⇒ ⭐ CPU ⛔ **không** phải ràng buộc; 2 vCPU là đủ |
+| Frame toàn thị trường, `symbol` kiểu `object` → `category` | 169,7 MB → **77,2 MB** ⇒ một `astype` tiết kiệm ~90 MB; cả 3 cột text ~270 MB. ⛔ **Chưa làm** — việc của Phase 2 |
+| 1 dòng `qmv_bar.raw` (150 field, JSON) | **4,2 KB** ⇒ 50 mã = 263 MB, toàn thị trường = **6,53 GB** (~25× `ohlcv`) |
+| Build context khi ⛔ không có `.dockerignore` | **275 MB** (`.venv` 207, `materials` 36, `.git` 32) so với ~3 MB source |
+| Backfill 1.270 phiên | 42–85 phút tuỳ delay; tải về chỉ **19,1 MB** ⇒ băng thông ⛔ không phải ràng buộc |
+
+⇒ Cấu hình chốt: **2 vCPU / 4 GB / 40 GB** để mở G1; **2 vCPU / 8 GB / 80 GB** cho production Phase 6–8.
+
+⭐⭐ **Ba luật vận hành ⛔ không được bỏ**, mỗi luật đã có test hoặc đã nằm trong artifact:
+
+1. **5432 ⛔ KHÔNG BAO GIỜ ra Internet.** ❗Docker tự ghi iptables và **đi vòng qua `ufw`**, nên một port đã `publish` thì tường lửa host ⛔ không chặn được. `deploy/docker-compose.yml` ⛔ không có `ports:` cho `db` chút nào; cần tunnel thì copy `docker-compose.override.yml.example` (bind `127.0.0.1`).
+2. ⭐ **`.gitignore` ⛔ KHÔNG áp dụng cho build context của Docker.** Hai file credential trong `materials/stock-screener/` bị git từ chối **chỉ vì** `.gitignore`; `docker build` ⛔ không đọc file đó. ⇒ `.dockerignore` loại `materials/` và `.env` là một luật **bảo mật**, ⛔ không phải tối ưu cỡ.
+3. **`mem_limit` trên app nhưng ⛔ KHÔNG trên `db`.** Giới hạn cgroup của PostgreSQL làm kernel giết backend bên trong cgroup đó; để DB tự quản buffer và chặn app mới là đúng chiều. Trên 4 GB, một `scan` không giới hạn có thể làm OOM killer chọn **PostgreSQL**.
+
+⚠️ Ngoài ra, ⛔ **không có timer `ingest`** trong `deploy/systemd/` — cố ý. Giờ chạy phụ thuộc phép đo "CafeF công bố zip lúc mấy giờ", mà phép đo đó ⛔ chưa làm. Một giờ đoán cho ra một job "thành công mà ⛔ không tải gì", tệ hơn ⛔ không có job.
+
+⚠️ `python:3.11-slim` rất có thể ⛔ **không** có `tzdata`, mà `ZoneInfo("Asia/Ho_Chi_Minh")` cần nó ⇒ `deploy/Dockerfile` cài `tzdata` **vô điều kiện**. ⚠️ UNVERIFIED là slim có sẵn hay không (⛔ không pull được image ở đây), nhưng cài thì đúng ở cả hai trường hợp.
+
+---
+
 ## Môi trường phát triển
 
 🔬 **MEASURED** 2026-12-07, máy Windows 11:
@@ -205,11 +275,13 @@ Dữ kiện này ⛔ không suy ra được từ code hiện tại, vì code hi�
 - `.venv` dựng bằng `C:/Python311/python.exe` → **Python 3.11.9**. Máy có cả 3.10/3.11/3.13/3.14, mặc định toàn cục là **3.14.2**.
 - ⛔ Dùng 3.11 chứ không 3.14 vì các package data cho Python mới nhất chưa chắc có wheel; và `materials/kt07/AGENTS.md:20` cũng quy ước 3.11.
 - `pandas_ta` ⛔ **không** nằm trong dependency: Phase 2 tự cài Ichimoku và ATR (~30 dòng) để kiểm soát quy ước dịch chuyển của Chikou và chu kỳ ATR.
-- Image Docker dùng `python:3.11-slim`, ⛔ **không** dùng `alpine` như `materials/kt06/screener/Dockerfile:2` — pandas/numpy trên musl phải build từ source.
+- Image Docker dùng `python:3.11-slim`, ⛔ **không** dùng `alpine` như `materials/kt06/screener/Dockerfile:2` — pandas/numpy trên musl phải build từ source. ⭐ Từ 2026-12-10 đây ⛔ không còn là ghi chú mà là code: `deploy/Dockerfile`, ghim bởi `tests/test_deploy.py`.
 - ⛔ Mọi mốc thời gian phải đi qua `LOCAL_TZ`; VPS chạy UTC. Ruff đã bật rule `DTZ` để chặn `datetime` không timezone.
 - Console Windows dùng cp1252 → `ptkt/cli.py` gọi `_force_utf8_output()` khi import, nếu không thì output tiếng Việt bị méo. 🔬 **MEASURED**: không reconfigure thì dấu gạch dài ra `\x97` thay vì `\xe2\x80\x94`.
 - ⚠️ **Ruff rule `DTZ` ⛔ không bắt được datetime naive do pandas sinh.** 🔬 2026-12-10: `pd.Timestamp(date(...)).to_pydatetime()` cho một datetime **naive** mà `DTZ` cho qua, và PostgreSQL diễn giải nó theo `TimeZone` của session (UTC trên VPS) ⇒ lệch 7 giờ. Đã sửa bằng `db.market_boundary()`. ⇒ Mọi mốc đi vào một query phải qua hàm đó hoặc `sources/_common.daily_bar_ts`, ⛔ không tin `DTZ` một mình.
-- ⚠️ **`.env` tồn tại nhưng RỖNG** (🔬 **MEASURED** 2026-12-10: 0 dòng). Nên vẫn ⛔ không có `DATABASE_URL`, và `docker` ⛔ không có trên máy này ⇒ cổng **G1** của `docs/rollout-plan.md` vẫn đóng.
+- ⚠️ **`.env` tồn tại nhưng RỖNG** (🔬 **MEASURED** 2026-12-10: 0 dòng). Nên vẫn ⛔ không có `DATABASE_URL`, và `docker` ⛔ không có trên máy này ⇒ cổng **G1** của `docs/rollout-plan.md` vẫn đóng. ⭐ Từ 2026-12-10 **đã có artifact** (`deploy/`, `Makefile`, `.dockerignore`) nên thứ còn thiếu để mở G1 ⛔ không còn là code, mà là **một máy có Docker** cộng một `.env` đã điền.
+- ⚠️ **`pip wheel` ⛔ không chạy được trong `.venv` này**: 🔬 2026-12-10 báo `invalid command 'bdist_wheel'` vì package `wheel` ⛔ không được cài, và `pip wheel` không có `--no-build-isolation` thì phải tải qua mạng. ⇒ Muốn kiểm **cái gì được đóng gói** thì dùng `python -c "import setuptools; setuptools.setup()" build_py --build-lib <dir>` — thuần offline và trả lời đúng câu hỏi đó.
+- `PyYAML` nằm trong extra `dev` (⛔ không phải dependency runtime): `tests/test_deploy.py` **parse** `deploy/docker-compose.yml` chứ ⛔ không grep chuỗi. Lý do: file đó ⛔ không chạy được trên máy này, nên nếu cũng ⛔ không parse được thì nó ⛔ **không có phép kiểm nào**.
 
 ---
 
@@ -220,3 +292,4 @@ Dữ kiện này ⛔ không suy ra được từ code hiện tại, vì code hi�
 | [20261207-1500-system-design-bootstrap.md](sessions/20261207-1500-system-design-bootstrap.md) | done | Thiết kế hệ thống, chốt 8 quyết định kiến trúc, dựng Phase 0: `pyproject.toml`, `.env.example`, `ptkt/config.py`, `ptkt/cli.py`, `docs/methodology-mapping.md`, 46 test. Phát hiện `vnstock` bị xoá/quarantine khỏi PyPI → Phase 1 bị chặn |
 | [20261209-1615-cafef-data-layer.md](sessions/20261209-1615-cafef-data-layer.md) | done | Khảo sát project cũ `materials/stock-screener`; dỡ blocker `vnstock` bằng CafeF; chặn hai file credential khỏi git; dựng `ptkt/data/` (db, 3 migration, CafeF reader, resample D→W, ingest+backfill resume được) + 4 lệnh CLI mới; 111 test. 🔬 Đo được CafeF chỉ lùi tới **2022-01-13** |
 | [20261210-1027-review-fixes-and-rollout-plan.md](sessions/20261210-1027-review-fixes-and-rollout-plan.md) | done | Code review toàn bộ code đã có → 22 phát hiện; sửa hết P0→P3. ❗Lớn nhất: ⛔ không có đường dựng DB mới (`init_db` không ai gọi) ⇒ thêm `ptkt init-db` + hàng rào `to_regclass` cho 001/002. Cộng: hai tài liệu nói ngược code về đơn vị giá, `last_seen` đi lùi, `query_ohlcv` lệch 7 giờ, guard số dòng rỗng nghĩa, cờ `partial` sai khi lễ thứ Sáu. Viết `docs/rollout-plan.md` (3 cổng chặn + Phase 2→10 + deploy). 115 → **168 test** |
+| [20261210-1128-server-sizing-and-dockerization.md](sessions/20261210-1128-server-sizing-and-dockerization.md) | done | Định cỡ server + Docker hoá, theo yêu cầu của người dùng. Viết `docs/server-sizing.md` (2 vCPU / 4–8 GB / 40–80 GB, bảng RAM quy từ số đo, tune PostgreSQL, cài gì lên host) và `docs/deployment.md` (runbook). Dựng `deploy/` thật: Dockerfile multi-stage non-root, compose với `service_healthy` + `profiles` + ⛔ không publish 5432, systemd, `backup.sh`, `Makefile`, `.dockerignore`. ❗Tìm và sửa một lỗi đóng gói: 🔬 **0 / 3** file migration `.sql` ⛔ không được đóng gói ⇒ `ptkt migrate` sẽ raise trong container. Bỏ `ccxt` (39 MB) + `tqdm` khỏi lõi. 168 → **207 test**. ⚠️ Toàn bộ `deploy/` **chưa từng được build hay chạy** — G1 vẫn đóng |

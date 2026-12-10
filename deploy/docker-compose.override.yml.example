@@ -1,0 +1,31 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Optional local override. Copy it to use it:
+#
+#     cp deploy/docker-compose.override.yml.example deploy/docker-compose.override.yml
+#
+# Compose picks up `docker-compose.override.yml` automatically when it sits
+# beside the main file. That copy is gitignored (.gitignore), because an
+# override is per-machine by nature; nothing in this example is a secret.
+#
+# What it does: publishes PostgreSQL on the loopback interface only, so a client
+# on the VPS itself -- or the far end of an SSH tunnel -- can reach it.
+#
+# ⭐⭐ Note the `127.0.0.1:` prefix. `- "5432:5432"` would bind 0.0.0.0 and
+# publish the database to the Internet, and Docker writes its own iptables rules
+# that bypass ufw, so a ufw policy of "only 22 is open" would NOT save you. If
+# you take the prefix off, you have exposed the database. docs/server-sizing.md
+# §A6 and docs/deployment.md.
+#
+# The intended use is the FireAnt historical backfill, which only runs on a
+# Windows machine (it reads the desktop app's .DAT files) and therefore has to
+# reach the VPS database from outside:
+#
+#     ssh -N -L 5432:127.0.0.1:5432 <user>@<vps>
+#
+# then point that machine's DATABASE_URL at 127.0.0.1:5432.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  db:
+    ports:
+      - "127.0.0.1:5432:5432"
