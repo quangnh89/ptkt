@@ -76,6 +76,131 @@ def test_config_never_prints_secret_values(tmp_path, monkeypatch):
     assert "TELEGRAM_BOT_TOKEN" in result.stdout
 
 
+# --------------------------------------------------------------------------- #
+# Commands that need a database say so, instead of producing a traceback
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("command", ["init-db", "db-status", ["migrate", "--apply"]])
+def test_database_commands_name_the_missing_key(tmp_path, command):
+    args = ([command] if isinstance(command, str) else list(command)) + [
+        "--env-file",
+        str(tmp_path / "absent.env"),
+    ]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 1
+    combined = result.stdout + (result.stderr or "")
+    assert "DATABASE_URL" in combined
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        "a missing setting must not surface as a traceback"
+    )
+
+
+def test_migrate_dry_run_touches_nothing_and_mentions_the_schema_step(tmp_path):
+    """Dry run is the default because these statements alter real price history."""
+    result = runner.invoke(app, ["migrate", "--env-file", str(tmp_path / "absent.env")])
+    assert result.exit_code == 0
+    assert "Dry run" in result.stdout
+    # It has to disclose that --apply creates the schema first, because that step is
+    # what makes a fresh database work at all.
+    assert "init-db" in result.stdout
+    for name in ("001_drop_retention.sql", "002_add_market_interval.sql", "003_new_tables.sql"):
+        assert name in result.stdout
+
+
+def test_migrate_apply_creates_the_schema_before_running_the_files(monkeypatch, tmp_path):
+    """⭐ Order is the fix for the fresh-install gap.
+
+    001 and 002 only alter `ohlcv`; 003 never creates it. On a new database nothing
+    had created it either, because no command called `init_db`. Running it first is
+    what makes one path work for both a new database and the earlier project's.
+    """
+    calls: list[str] = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@localhost:5432/d")
+
+    from ptkt.data import db as db_module
+
+    monkeypatch.setattr(db_module, "get_engine", lambda url: object())  # noqa: ARG005
+    monkeypatch.setattr(
+        db_module,
+        "init_db",
+        lambda engine: (calls.append("init_db"), db_module.InitReport())[1],  # noqa: ARG005
+    )
+    monkeypatch.setattr(
+        db_module, "count_rows", lambda engine, table: (calls.append("count"), 0)[1]  # noqa: ARG005
+    )
+    monkeypatch.setattr(
+        db_module,
+        "apply_migrations",
+        lambda engine: (  # noqa: ARG005
+            calls.append("apply_migrations"),
+            [db_module.MigrationResult(name, True) for name in db_module.MIGRATIONS],
+        )[1],
+    )
+
+    result = runner.invoke(app, ["migrate", "--apply", "--env-file", str(tmp_path / "a.env")])
+    assert result.exit_code == 0, result.stdout + (result.stderr or "")
+    assert calls.index("init_db") < calls.index("apply_migrations")
+
+
+def test_migrate_apply_fails_when_ohlcv_disappears(monkeypatch, tmp_path):
+    """A lost table must not be reported as success.
+
+    `count_rows` returns None only for an absent relation, so before=100 and
+    after=None means the table is gone. The first version compared the two and said
+    nothing, then printed "All migrations applied." in green.
+    """
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@localhost:5432/d")
+    counts = iter([100, None])
+
+    from ptkt.data import db as db_module
+
+    monkeypatch.setattr(db_module, "get_engine", lambda url: object())  # noqa: ARG005
+    monkeypatch.setattr(db_module, "init_db", lambda engine: db_module.InitReport())  # noqa: ARG005
+    monkeypatch.setattr(db_module, "count_rows", lambda engine, table: next(counts))  # noqa: ARG005
+    monkeypatch.setattr(
+        db_module,
+        "apply_migrations",
+        lambda engine: [  # noqa: ARG005
+            db_module.MigrationResult(name, True) for name in db_module.MIGRATIONS
+        ],
+    )
+
+    result = runner.invoke(app, ["migrate", "--apply", "--env-file", str(tmp_path / "a.env")])
+    assert result.exit_code == 1
+    combined = result.stdout + (result.stderr or "")
+    assert "does not exist now" in combined
+    assert "All migrations applied" not in combined
+
+
+# --------------------------------------------------------------------------- #
+# Argument validation
+# --------------------------------------------------------------------------- #
+
+def test_ingest_rejects_a_count_below_one(tmp_path):
+    """`--count 0` sliced [-0:], which in Python is the whole list.
+
+    So asking for no sessions fetched about five of them.
+    """
+    result = runner.invoke(
+        app, ["ingest", "vn", "--count", "0", "--env-file", str(tmp_path / "absent.env")]
+    )
+    assert result.exit_code == 1
+    assert "at least 1" in result.stdout + (result.stderr or "")
+
+
+def test_ingest_refuses_date_and_count_together(tmp_path):
+    """They mean different things, so silently ignoring one is worse than refusing."""
+    result = runner.invoke(
+        app,
+        [
+            "ingest", "vn", "--date", "2026-12-08", "--count", "5",
+            "--env-file", str(tmp_path / "absent.env"),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "cannot be combined" in result.stdout + (result.stderr or "")
+
+
 def test_vietnamese_output_survives_a_subprocess():
     """Run the CLI as a real process, which is where a code page actually bites.
 

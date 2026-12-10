@@ -57,6 +57,16 @@ def build_archive(
     return buffer.getvalue()
 
 
+def build_archive_for(day: date) -> bytes:
+    """The same fixture, dated to `day`, the way the live service answers."""
+    stamp = day.strftime("%Y%m%d")
+    return build_archive(
+        hsx=HSX_CSV.replace("20261208", stamp),
+        hnx=HNX_CSV.replace("20261208", stamp),
+        upcom=UPCOM_CSV.replace("20261208", stamp),
+    )
+
+
 class FakeResponse:
     def __init__(self, status_code: int, content: bytes = b"", content_type: str = "application/zip"):
         self.status_code = status_code
@@ -148,12 +158,46 @@ def test_prices_are_kept_in_the_sources_own_unit():
 
 
 def test_bar_date_comes_from_the_file_not_the_request():
-    """A mislabelled archive must not silently shift a session."""
+    """A bar is dated by the file's own column, never by the URL that fetched it.
+
+    ❗This test's docstring used to claim it proved "a mislabelled archive must not
+    silently shift a session". It proves no such thing: it shows the bars land on the
+    4th when the 8th was requested, which is correct, but on its own that happens
+    *silently*. Saying so is a separate property, checked by the two tests below.
+    """
     other_day = HSX_CSV.replace("20261208", "20261204")
     frame, _ = vn_cafef.parse_archive(
         build_archive(hsx=other_day, hnx=None, upcom=None), date(2026, 12, 8)
     )
     assert {ts.day for ts in frame["ts"]} == {4}
+
+
+def test_a_wrong_session_is_named_in_the_result():
+    """The day asked for is still missing, and something has to say so.
+
+    `ingest.stored_days` decides what a resumed backfill may skip by reading what is
+    stored. If the archive for the 8th actually held the 4th and nobody mentioned it,
+    every subsequent run would re-request the 8th and get the same answer, for ever.
+    """
+    other_day = HSX_CSV.replace("20261208", "20261204")
+    url = vn_cafef.session_url(date(2026, 12, 8))
+    session = FakeSession(
+        {url: FakeResponse(200, build_archive(hsx=other_day, hnx=None, upcom=None))}
+    )
+    result = vn_cafef.fetch_session(date(2026, 12, 8), session=session)
+    assert result.dates == {date(2026, 12, 4)}
+    assert result.date_mismatch is not None
+    assert "2026-12-04" in result.date_mismatch
+    assert "2026-12-08" in result.date_mismatch
+
+
+def test_a_matching_archive_reports_no_mismatch():
+    """Guards the test above from passing vacuously."""
+    url = vn_cafef.session_url(date(2026, 12, 8))
+    session = FakeSession({url: FakeResponse(200, build_archive())})
+    result = vn_cafef.fetch_session(date(2026, 12, 8), session=session)
+    assert result.dates == {date(2026, 12, 8)}
+    assert result.date_mismatch is None
 
 
 def test_a_changed_format_raises_instead_of_returning_fewer_columns():
@@ -242,6 +286,21 @@ def test_price_unit_check_catches_a_thousandfold_mistake():
 
 def test_price_unit_check_is_silent_on_an_empty_frame():
     assert vn_cafef.check_price_unit(pd.DataFrame(columns=["close"]), "KVND") == []
+
+
+def test_the_price_unit_message_quotes_the_bound_it_applied():
+    """A message that disagrees with the code teaches the reader the wrong threshold.
+
+    The KVND branch accepts 0.1 to 2,000 but used to say "roughly between 1 and
+    1,000"; the VND branch accepted 100 to 2,000,000 and said "1,000 and 1,000,000".
+    """
+    frame = pd.DataFrame({"close": [0.01, 0.01, 0.01]})
+    problem = vn_cafef.check_price_unit(frame, "KVND")[0]
+    assert "0.1" in problem and "2,000" in problem
+
+    frame = pd.DataFrame({"close": [1.0, 1.0, 1.0]})
+    problem = vn_cafef.check_price_unit(frame, "VND")[0]
+    assert "100" in problem and "2,000,000" in problem
 
 
 # --------------------------------------------------------------------------- #

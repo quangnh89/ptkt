@@ -15,6 +15,12 @@ Stamping by the last contained session makes the timestamp an honest "as of": th
 bar dated 2026-12-09 contains Monday through Wednesday and nothing later. A week
 still in progress therefore produces a bar that grows as the week goes on, which is
 correct and is what ``partial`` marks.
+
+❗``sessions`` and ``partial`` are **not** columns of ``ohlcv`` (see
+``db.OHLCV_COLUMNS``), so writing a weekly bar to the database loses them: a
+half-finished week would be indistinguishable from a complete one once stored. Until
+that is decided -- an extra column, or only ever storing complete weeks -- nothing
+writes ``interval="1W"`` to the database. See docs/rollout-plan.md, Phase 2.
 """
 
 from __future__ import annotations
@@ -40,7 +46,19 @@ def to_weekly(df: pd.DataFrame, *, keep_partial: bool = True) -> pd.DataFrame:
 
     Returns the canonical frame with ``interval="1W"``, plus two extra columns:
     ``sessions`` (how many daily bars went into the bar) and ``partial`` (whether
-    the ISO week is complete, i.e. it contains a Friday).
+    more sessions of that week may still arrive).
+
+    ❗``partial`` is **not** "this week contains a Friday". The first version tested
+    exactly that, and a week whose Friday was a public holiday -- Tet and several
+    other breaks every year on this market -- stayed ``partial=True`` for ever. With
+    ``keep_partial=False``, which is the backtest path, that whole week then vanished
+    from the data, and nothing said so.
+
+    A week is finished once a later session exists, whatever weekday it ended on. So
+    only the newest week of a symbol can be partial, and it is partial until it
+    reaches a Friday. A week that ended on Thursday and is still the newest stays
+    partial, which is the honest answer: nothing here can know yet whether Friday
+    will trade.
     """
     if df.empty:
         out = df.copy()
@@ -67,10 +85,13 @@ def to_weekly(df: pd.DataFrame, *, keep_partial: bool = True) -> pd.DataFrame:
     weekly = grouped.agg(**{name: (name, how) for name, how in _AGG.items()})
     weekly["ts"] = grouped["ts"].max()
     weekly["sessions"] = grouped["ts"].size()
-    # A complete week has reached Friday. day_of_week: Monday 0 ... Friday 4.
-    weekly["partial"] = grouped["ts"].max().dt.day_of_week < 4
     weekly = weekly.reset_index()
     weekly["interval"] = "1W"
+
+    # Only the newest week of a symbol can still grow, and it stops being partial
+    # once it reaches a Friday. day_of_week: Monday 0 ... Friday 4.
+    newest = weekly.groupby(["market", "symbol"], sort=False)["ts"].transform("max")
+    weekly["partial"] = weekly["ts"].eq(newest) & weekly["ts"].dt.day_of_week.lt(4)
 
     if not keep_partial:
         weekly = weekly[~weekly["partial"]]

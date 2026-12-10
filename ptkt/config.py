@@ -24,12 +24,28 @@ from dotenv import load_dotenv
 
 ENV_EXAMPLE = ".env.example"
 
-# Price units a data source may report. The ingest layer normalises everything to
-# VND before anything is stored, so the rest of the system never has to ask.
+# Price units a data source may report.
+#
+# ❗Nothing is converted at ingest. A price is stored in the unit its source reported
+# and `PRICE_UNIT` records which that is; the multiplier below is applied at the point
+# of use, through `VnSourceConfig.price_to_vnd`. The reasoning is in
+# `ptkt/data/db.py:20-24`: converting on the way in would make every stored row depend
+# on a config value that can later change, and a mis-set value would rescale the whole
+# history by 1000 without a trace.
+#
+# This comment used to claim the opposite -- "the ingest layer normalises everything to
+# VND before anything is stored" -- and so did `.env.example`. Both were wrong, and
+# wrong in the expensive direction: code written against them would compare a CafeF
+# close of 7.20 with MIN_PRICE_VND=10000 and reject the entire market.
 _PRICE_UNIT_TO_VND: dict[str, Decimal] = {
     "VND": Decimal(1),
     "KVND": Decimal(1000),
 }
+
+# Accepted spellings for a boolean setting. A value outside this set is an error, not
+# a quiet False: `QMV_ENABLED=ture` should say so rather than disable the source.
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on", "y", "t"})
+_FALSE_WORDS = frozenset({"0", "false", "no", "off", "n", "f"})
 
 _SIZING_MODES = ("min", "kt06", "kt07")
 _LLM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -107,16 +123,41 @@ def _decimal(key: str, default: str) -> Decimal:
     raw = _raw(key)
     source = raw if raw is not None else default
     try:
-        return Decimal(source)
+        value = Decimal(source)
     except InvalidOperation as exc:
         raise InvalidConfigError(key, source, "expected a decimal number") from exc
+    # `Decimal` accepts "NaN" and "Infinity", and neither survives contact with a risk
+    # calculation. Measured 2026-12-10: `Decimal("Infinity") <= 0` is False, so
+    # `NAV_VND=Infinity` passed the positive-amount check and became an unbounded
+    # account size, while `Decimal("NaN") <= 0` raises `InvalidOperation` and produced
+    # a traceback instead of this module's own error.
+    if not value.is_finite():
+        raise InvalidConfigError(key, source, "expected a finite number")
+    return value
 
 
 def _bool(key: str, default: bool) -> bool:
+    """Read a flag, refusing anything that is neither true nor false.
+
+    An earlier version treated every unrecognised value as False. That made a typo in
+    a switch silent -- `QMV_ENABLED=ture` simply turned the source off -- which is the
+    opposite of what the rest of this module does: `_int`, `_decimal` and `_choice` all
+    raise.
+    """
     raw = _raw(key)
     if raw is None:
         return default
-    return raw.lower() in {"1", "true", "yes", "on"}
+    lowered = raw.lower()
+    if lowered in _TRUE_WORDS:
+        return True
+    if lowered in _FALSE_WORDS:
+        return False
+    raise InvalidConfigError(
+        key,
+        raw,
+        f"expected true ({', '.join(sorted(_TRUE_WORDS))}) "
+        f"or false ({', '.join(sorted(_FALSE_WORDS))})",
+    )
 
 
 def _csv(key: str) -> list[str]:

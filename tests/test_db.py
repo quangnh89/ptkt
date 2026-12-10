@@ -134,7 +134,13 @@ def test_a_zero_close_is_carried_forward():
 
 
 def test_repair_does_not_borrow_across_symbols():
-    """AAA's previous close must never fill a gap in BBB."""
+    """AAA's previous close must never fill a gap in BBB.
+
+    BBB's first stored bar is a zero, so there is nothing within its own symbol to
+    carry. The row is dropped rather than returned as NaN: the write path refuses NaN
+    (sources/_common.finalize), so returning it here would have put NaN into Ichimoku
+    and ATR while the two paths disagreed about what a usable bar is.
+    """
     aaa = frame([(date(2026, 12, 7), 10.0, 10.0, 10.0, 10.0)], "AAA")
     bbb = frame(
         [
@@ -144,10 +150,22 @@ def test_repair_does_not_borrow_across_symbols():
         "BBB",
     )
     repaired = db.repair_zero_prices(pd.concat([aaa, bbb], ignore_index=True))
-    first_bbb = repaired[(repaired["symbol"] == "BBB")].iloc[0]
-    # Nothing precedes it within its own symbol, so it stays unknown rather than
-    # inheriting AAA's 10.0.
-    assert pd.isna(first_bbb["close"])
+    remaining = repaired[repaired["symbol"] == "BBB"]
+    assert len(remaining) == 1, "the unrepairable leading row is dropped"
+    assert remaining.iloc[0]["close"] == 50.0
+    assert not repaired[list(db._PRICE_COLUMNS)].isna().to_numpy().any()
+    assert 10.0 not in set(remaining["close"]), "BBB never inherits AAA's close"
+
+
+def test_a_zero_in_any_price_column_is_repaired():
+    """The first version only looked at `close`, so this row passed through untouched."""
+    rows = [
+        (date(2026, 12, 7), 10.0, 10.5, 9.8, 10.2),
+        (date(2026, 12, 8), 0.0, 10.6, 10.1, 10.4),
+    ]
+    repaired = db.repair_zero_prices(frame(rows))
+    assert repaired.iloc[1]["open"] == 10.4, "carried from its own repaired close"
+    assert repaired.iloc[1]["close"] == 10.4, "a good close is not overwritten"
 
 
 def test_repair_leaves_clean_data_alone():
@@ -240,10 +258,151 @@ def test_a_failing_migration_stops_the_rest():
     assert len(results) == 2, "003 was never attempted"
 
 
+class CountingConn:
+    """A connection that answers to_regclass, then count(*)."""
+
+    def __init__(self, exists: bool, rows: int = 0):
+        self.exists = exists
+        self.rows = rows
+
+    def execute(self, statement, params=None):  # noqa: ARG002
+        sql = str(statement)
+        value = ("public.ohlcv" if self.exists else None) if "to_regclass" in sql else self.rows
+
+        class Scalar:
+            def scalar(self):
+                return value
+
+            def scalar_one(self):
+                return value
+
+        return Scalar()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 def test_count_rows_returns_none_for_a_missing_table():
     """A fresh database has no ohlcv yet; that is an answer, not an error."""
+    class Engine:
+        def connect(self):
+            return CountingConn(exists=False)
+
+    assert db.count_rows(Engine(), "ohlcv") is None  # type: ignore[arg-type]
+
+
+def test_count_rows_counts_an_existing_table():
+    class Engine:
+        def connect(self):
+            return CountingConn(exists=True, rows=1_480_000)
+
+    assert db.count_rows(Engine(), "ohlcv") == 1_480_000  # type: ignore[arg-type]
+
+
+def test_count_rows_raises_when_it_cannot_count():
+    """⭐ The distinction `ptkt migrate --apply` depends on.
+
+    Returning None for any failure made the before/after guard vacuous: a migration
+    that lost the table gave None != None -> False, the guard said nothing, and the
+    command printed success in green. "Could not count" is not "no rows".
+    """
     class Exploding:
         def connect(self):
-            raise RuntimeError('relation "ohlcv" does not exist')
+            raise RuntimeError("connection refused")
 
-    assert db.count_rows(Exploding(), "ohlcv") is None  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="connection refused"):
+        db.count_rows(Exploding(), "ohlcv")  # type: ignore[arg-type]
+
+
+def test_count_rows_refuses_a_table_it_does_not_know():
+    """The table name is interpolated into SQL, so the set of names is closed."""
+    with pytest.raises(ValueError, match="unknown table"):
+        db.count_rows(object(), "ohlcv; DROP TABLE ohlcv")  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- #
+# Creating a schema from nothing
+# --------------------------------------------------------------------------- #
+
+def test_only_init_db_can_create_ohlcv():
+    """⭐ The gap that made a fresh install impossible.
+
+    `init_db` is the only code that creates the ohlcv hypertable: 001 and 002 only
+    alter a table that already exists, and 003 creates the nine supporting tables but
+    not ohlcv. For two sessions nothing called init_db, so the documented path --
+    empty database, then `ptkt migrate --apply`, then ingest -- could not work. This
+    pins both halves: no migration creates ohlcv, and the CLI exposes the thing that
+    does.
+    """
+    for name in db.MIGRATIONS:
+        sql = statements(name).upper()
+        assert "CREATE TABLE IF NOT EXISTS OHLCV" not in sql
+        assert "CREATE TABLE OHLCV" not in sql
+
+    from ptkt import cli
+
+    commands = {command.name for command in cli.app.registered_commands}
+    assert "init-db" in commands
+
+
+@pytest.mark.parametrize("name", ["001_drop_retention.sql", "002_add_market_interval.sql"])
+def test_migrations_for_the_old_database_are_no_ops_on_a_new_one(name):
+    """Neither may fail just because the table it migrates does not exist yet.
+
+    remove_retention_policy() takes a REGCLASS, so naming an absent table raises 42P01
+    whatever if_exists says, and ALTER TABLE on an absent table raises the same. Before
+    these guards, the first file failed on every fresh install and apply_migrations()
+    stopped before 002 and 003 ever ran.
+    """
+    sql = statements(name)
+    assert "to_regclass" in sql, f"{name} must check that the table exists first"
+
+
+@pytest.mark.parametrize("name", ["001_drop_retention.sql", "002_add_market_interval.sql"])
+def test_the_guarded_blocks_are_well_formed(name):
+    """The only mechanical check available for these files without a server.
+
+    ⚠️ Nothing here has ever been parsed by PostgreSQL. This catches a truncated file
+    or an unbalanced dollar-quote -- the failures that would stop the whole run on
+    first contact -- and nothing more; see docs/rollout-plan.md gate G1.
+    """
+    sql = db.migration_sql(name)
+    assert sql.count("$$") % 2 == 0, "unbalanced dollar-quoting"
+    assert sql.count("DO $$") == sql.count("END $$;"), "every DO block must be closed"
+    body = statements(name)
+    # Every `IF ... THEN` needs its own `END IF;`. Counting BEGIN against END does not
+    # work here, because `END IF;` contains `END`.
+    assert body.count(" THEN") == body.count("END IF;"), "an IF is left unclosed"
+
+
+def test_migration_002_does_not_fight_an_existing_correct_key():
+    """init_db now runs first, so 002 meets a table whose key is already pk_ohlcv.
+
+    Unguarded, ADD CONSTRAINT pk_ohlcv then failed with "already exists".
+    """
+    sql = statements("002_add_market_interval.sql")
+    assert "pg_constraint" in sql
+    assert "pk_ohlcv" in sql
+
+
+def test_symbol_meta_is_defined_the_same_way_in_both_places():
+    """It exists twice: as SQLAlchemy metadata and as DDL in 003.
+
+    They agree today. This fails the moment they stop agreeing, which is the only
+    thing that makes two sources of truth survivable.
+    """
+    from_code = {column.name for column in db.symbol_meta_table.columns}
+    block = (
+        db.migration_sql("003_new_tables.sql")
+        .split("CREATE TABLE IF NOT EXISTS symbol_meta")[1]
+        .split(");")[0]
+    )
+    from_sql = {
+        line.split()[0]
+        for line in (raw.strip() for raw in block.splitlines())
+        if line and not line.startswith(("--", "CONSTRAINT", "(", ")"))
+    }
+    assert from_code == from_sql

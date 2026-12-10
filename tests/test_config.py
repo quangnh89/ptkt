@@ -195,6 +195,18 @@ def test_llm_defaults(clean_env):
         ("LLM_EFFORT", "turbo", "not an effort level the API accepts"),
         ("TELEGRAM_ALLOWED_USER_IDS", "alice,bob", "Telegram ids are integers"),
         ("VALUE_AREA_PCT", "70", "must be a fraction, not a percentage"),
+        # Decimal() accepts these two spellings and neither survives a risk
+        # calculation. Measured 2026-12-10: Decimal("Infinity") <= 0 is False, so an
+        # infinite NAV passed the positive-amount check, and Decimal("NaN") <= 0
+        # raises InvalidOperation, so a traceback replaced this module's own error.
+        ("NAV_VND", "Infinity", "an unbounded account size is not an account size"),
+        ("NAV_VND", "NaN", "must be this module's error, not a decimal traceback"),
+        ("MIN_STOP_ATR_MULT", "Infinity", "a stop multiplier has to be finite"),
+        ("MIN_PRICE_VND", "NaN", "a gate threshold has to be a number"),
+        # An unrecognised boolean used to be silently false, so a typo turned a data
+        # source off and said nothing.
+        ("QMV_ENABLED", "ture", "a misspelled flag must not quietly disable QMV"),
+        ("LLM_ENABLED", "maybe", "not a boolean"),
     ],
 )
 def test_invalid_values_raise(clean_env, monkeypatch, key, value, why):
@@ -202,6 +214,18 @@ def test_invalid_values_raise(clean_env, monkeypatch, key, value, why):
     with pytest.raises(InvalidConfigError) as exc:
         Config.load(clean_env)
     assert key in str(exc.value), why
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on", "y", "t"])
+def test_boolean_true_spellings(clean_env, monkeypatch, value):
+    monkeypatch.setenv("QMV_ENABLED", value)
+    assert Config.load(clean_env).qmv.enabled is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "FALSE", "no", "off", "n", "f"])
+def test_boolean_false_spellings(clean_env, monkeypatch, value):
+    monkeypatch.setenv("LLM_ENABLED", value)
+    assert Config.load(clean_env).llm.enabled is False
 
 
 def test_nav_accepts_grouped_digits(clean_env, monkeypatch):
@@ -263,6 +287,51 @@ def test_price_unit_conversion_factor(clean_env, monkeypatch):
     assert Config.load(clean_env).vn.price_to_vnd == Decimal(1000), "KVND is the default"
     monkeypatch.setenv("PRICE_UNIT", "VND")
     assert Config.load(clean_env).vn.price_to_vnd == Decimal(1)
+
+
+def test_nothing_in_the_data_layer_converts_a_price_at_ingest():
+    """⭐ The invariant two documents used to deny.
+
+    `ptkt/config.py` and `.env.example` both claimed "the ingest layer normalises
+    everything to VND before anything is stored". They were wrong, and wrong in the
+    expensive direction: code written against that sentence would compare a CafeF
+    close of 7.20 against MIN_PRICE_VND=10000 and reject the entire market.
+
+    This checks the behaviour rather than the prose. A price that goes through the
+    reader comes out in the source's own unit, untouched.
+    """
+    from datetime import date
+
+    from ptkt.data.sources import vn_cafef
+    from tests.test_cafef import build_archive
+
+    frame, _ = vn_cafef.parse_archive(build_archive(), date(2026, 12, 8))
+    aaa = frame[frame["symbol"] == "AAA"].iloc[0]
+    assert float(aaa["close"]) == 6.14, "6.14 thousand dong, not 6140"
+
+
+def test_the_price_unit_documents_state_that_explicitly():
+    """And the prose has to agree with it.
+
+    A behaviour test cannot catch a comment that teaches the next reader to double the
+    scale, and AGENTS.md section 3.2 forbids two statements about one subject
+    disagreeing. Both files now carry the rule in the negative, next to the setting.
+
+    ⚠️ This asserts what the files *do* say, not what they no longer say. Checking for
+    the absence of the old sentence looked stronger and was in fact broken: both files
+    deliberately quote it while explaining the correction, so an absence assertion
+    failed on the very text that fixes the problem. Same trap as the migration-comment
+    tests of 2026-12-09 (see that session log's Correction #2), from the other side.
+    """
+    root = Path(__file__).resolve().parents[1]
+    config_source = (root / "ptkt" / "config.py").read_text(encoding="utf-8")
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+
+    assert "Nothing is converted at ingest" in config_source
+    assert "price_to_vnd" in config_source
+
+    assert "KHÔNG quy đổi lúc nạp" in env_example
+    assert "đúng đơn vị nguồn" in env_example
 
 
 def test_cafef_is_the_default_vn_source(clean_env):

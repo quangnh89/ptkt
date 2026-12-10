@@ -31,7 +31,15 @@ Những lựa chọn này ⛔ không suy ra được từ code, và chúng đị
 | Runtime | VPS ngoài, 24/7 | Độc lập với máy cá nhân |
 | Crypto | Cùng engine, sàn Binance, **chỉ dữ liệu nến** (chưa footprint) | |
 
-Kế hoạch đầy đủ 11 mục nằm ở `C:\Users\quangnh14\.claude\plans\t-i-mu-n-thi-t-k-lexical-piglet.md` — ⚠️ file đó **nằm ngoài repo**, nên ⛔ không survive một bản clone mới. Phần cốt lõi của nó được đẩy vào file này và các session log.
+## Quyết định bổ sung, 2026-12-10
+
+| Chủ đề | Lựa chọn |
+|---|---|
+| Phạm vi kế hoạch được yêu cầu | **Lộ trình đầy đủ Phase 2→10** tới khi bot Telegram sống trên VPS |
+| Xử lý phát hiện của code review | **Sửa tất cả**, từ P0 tới P3 |
+| Nơi lưu lộ trình | ⭐ **`docs/rollout-plan.md`, trong repo** |
+
+⭐ **Sửa tại chỗ 2026-12-10: `docs/rollout-plan.md` giờ là nguồn chân lý cho lộ trình.** Section này trước đây trỏ tới `C:\Users\quangnh14\.claude\plans\t-i-mu-n-thi-t-k-lexical-piglet.md`. ⚠️ File đó **nằm ngoài repo** nên ⛔ không survive một bản clone ⇒ nó ⛔ **không còn** là nguồn chân lý, chỉ là lịch sử của một session. Ba chỗ nội dung đã khác bản cũ, ghi ở `docs/rollout-plan.md` §7.
 
 ---
 
@@ -105,7 +113,11 @@ Trả về mỗi phiên một bản ghi (~150 trường): dòng tiền (`Tienvao
 
 ⚠️ Chưa biết response có vốn hoá hay không — bảng trường của tài liệu ⛔ không nêu. Cần một request thật để kiểm (xem Follow-up).
 
-❗**`materials/stock-screener/login_api.txt` chứa capture đăng nhập thật** (`UserName=`, `Password=`, `ASP.NET_SessionId`), và `.env.debug.7z` là archive của các file env. 🔬 **MEASURED** 2026-12-09: cây đó **untracked** (`git ls-files` = 0 file) và `.gitignore` của project cũ ⛔ không loại `*.txt`/`*.7z` ⇒ một lệnh `git add -A` sẽ stage cả hai. Đã thêm hai dòng vào `.gitignore` của `ptkt` (dòng 24–25) và xác minh bằng `git check-ignore`. ⚠️ **Hai file vẫn nằm trên đĩa** — xoá chúng và **đổi mật khẩu QMV** là quyết định của người.
+❗**`materials/stock-screener/login_api.txt` chứa capture đăng nhập thật** (`UserName=`, `Password=`, `ASP.NET_SessionId`), và `.env.debug.7z` là archive của các file env. 🔬 **MEASURED** 2026-12-09: cây đó **untracked** (`git ls-files` = 0 file) và `.gitignore` của project cũ ⛔ không loại `*.txt`/`*.7z` ⇒ một lệnh `git add -A` sẽ stage cả hai.
+
+⭐ **Sửa tại chỗ 2026-12-10** (dữ kiện cũ nêu "dòng 24–25" đã lệch): 🔬 **MEASURED** `git check-ignore -v` trả **`.gitignore:38`** cho cả hai file — giờ có **ba** luật, hai luật hẹp ở dòng 24–25 và một luật `/materials/stock-screener` ở dòng 38 loại **cả cây**. Luật cuối thắng, nên bảo vệ **mạnh hơn** trước, ⛔ không yếu hơn. ⚠️ Dòng 38 nằm dưới tiêu đề `# OS và editor`, tức là đặt sai chỗ — vô hại nhưng gây nhầm khi đọc.
+
+⚠️ **Hai file vẫn nằm trên đĩa** — xoá chúng và **đổi mật khẩu QMV** là quyết định của người.
 
 ---
 
@@ -159,6 +171,33 @@ Theo backtest 808 mã 2010–2024 của `materials/kt06/bai7.md` (✅ **REPO**) 
 
 ---
 
+## ❗Đường dựng database mới từng KHÔNG tồn tại — và vì sao nó bị che
+
+Dữ kiện này ⛔ không suy ra được từ code hiện tại, vì code hiện tại **đã đúng**. Nó giải thích **vì sao** code có hình dạng đó, và nó là một bài học về cách làm việc.
+
+✅ **REPO**, phát hiện bằng code review 2026-12-10, sửa cùng ngày:
+
+| Dữ kiện | Nguồn |
+|---|---|
+| `init_db()` là thứ **duy nhất** tạo được bảng `ohlcv` + hypertable | `ptkt/data/db.py`, hàm `init_db` |
+| Suốt hai session đầu, `init_db` ⛔ **không có caller nào** | `grep -n "init_db"` toàn repo |
+| `003_new_tables.sql` tạo 9 bảng phụ trợ nhưng ⛔ **không có `ohlcv`** | file đó |
+| `001` và `002` chỉ **sửa** một bảng đã có ⇒ trên DB trắng đều lỗi `42P01` | hai file đó |
+
+⇒ Quy trình mà `README.md` §0 hướng dẫn (docker compose lên DB trắng → `ptkt migrate --apply` → `ingest`) **không chạy được**, dù 115 test đều xanh.
+
+❗**Vì sao không ai thấy:** đúng cái mục "Chưa xác minh #1" của session log 2026-12-09 đã ghi — đường ghi DB chưa từng chạy thật — nên ⛔ không ai phát hiện ra nó **không thể** chạy. Một lỗ hổng nằm đúng trong vùng mà ta đã tự ghi là chưa kiểm.
+
+⇒ Ba hệ quả **sống trong code**, ⛔ đừng "dọn" chúng ở session sau:
+
+1. `ptkt init-db` tồn tại, và `ptkt migrate --apply` **gọi `init_db()` trước** khi chạy 001/002/003.
+2. `001` và `002` được bọc bởi `to_regclass` để là **no-op** trên DB trắng. ❗`remove_retention_policy` nhận một `REGCLASS`, nên gọi tên một bảng không tồn tại là lỗi bất kể `if_exists` — `if_exists` nói về **policy**, ⛔ không nói về **bảng**.
+3. `002` còn hai hàng rào nữa: ⛔ không đổi PK khi `pk_ohlcv` đã đúng (vì `init_db` vừa tạo nó), và **dừng kèm hướng dẫn** nếu `ohlcv` còn chunk đã nén (project cũ nén sau 1 ngày nên DB của nó rất có thể có).
+
+⭐ **Bài học áp dụng cho mọi phase sau: "đã có test" ⛔ không giống "đã chạy".** Mỗi phase phải có một tiêu chí "xong khi" chạy thật. Đó là lý do `docs/rollout-plan.md` có ba cổng chặn.
+
+---
+
 ## Môi trường phát triển
 
 🔬 **MEASURED** 2026-12-07, máy Windows 11:
@@ -169,6 +208,8 @@ Theo backtest 808 mã 2010–2024 của `materials/kt06/bai7.md` (✅ **REPO**) 
 - Image Docker dùng `python:3.11-slim`, ⛔ **không** dùng `alpine` như `materials/kt06/screener/Dockerfile:2` — pandas/numpy trên musl phải build từ source.
 - ⛔ Mọi mốc thời gian phải đi qua `LOCAL_TZ`; VPS chạy UTC. Ruff đã bật rule `DTZ` để chặn `datetime` không timezone.
 - Console Windows dùng cp1252 → `ptkt/cli.py` gọi `_force_utf8_output()` khi import, nếu không thì output tiếng Việt bị méo. 🔬 **MEASURED**: không reconfigure thì dấu gạch dài ra `\x97` thay vì `\xe2\x80\x94`.
+- ⚠️ **Ruff rule `DTZ` ⛔ không bắt được datetime naive do pandas sinh.** 🔬 2026-12-10: `pd.Timestamp(date(...)).to_pydatetime()` cho một datetime **naive** mà `DTZ` cho qua, và PostgreSQL diễn giải nó theo `TimeZone` của session (UTC trên VPS) ⇒ lệch 7 giờ. Đã sửa bằng `db.market_boundary()`. ⇒ Mọi mốc đi vào một query phải qua hàm đó hoặc `sources/_common.daily_bar_ts`, ⛔ không tin `DTZ` một mình.
+- ⚠️ **`.env` tồn tại nhưng RỖNG** (🔬 **MEASURED** 2026-12-10: 0 dòng). Nên vẫn ⛔ không có `DATABASE_URL`, và `docker` ⛔ không có trên máy này ⇒ cổng **G1** của `docs/rollout-plan.md` vẫn đóng.
 
 ---
 
@@ -178,3 +219,4 @@ Theo backtest 808 mã 2010–2024 của `materials/kt06/bai7.md` (✅ **REPO**) 
 |---|---|---|
 | [20261207-1500-system-design-bootstrap.md](sessions/20261207-1500-system-design-bootstrap.md) | done | Thiết kế hệ thống, chốt 8 quyết định kiến trúc, dựng Phase 0: `pyproject.toml`, `.env.example`, `ptkt/config.py`, `ptkt/cli.py`, `docs/methodology-mapping.md`, 46 test. Phát hiện `vnstock` bị xoá/quarantine khỏi PyPI → Phase 1 bị chặn |
 | [20261209-1615-cafef-data-layer.md](sessions/20261209-1615-cafef-data-layer.md) | done | Khảo sát project cũ `materials/stock-screener`; dỡ blocker `vnstock` bằng CafeF; chặn hai file credential khỏi git; dựng `ptkt/data/` (db, 3 migration, CafeF reader, resample D→W, ingest+backfill resume được) + 4 lệnh CLI mới; 111 test. 🔬 Đo được CafeF chỉ lùi tới **2022-01-13** |
+| [20261210-1027-review-fixes-and-rollout-plan.md](sessions/20261210-1027-review-fixes-and-rollout-plan.md) | done | Code review toàn bộ code đã có → 22 phát hiện; sửa hết P0→P3. ❗Lớn nhất: ⛔ không có đường dựng DB mới (`init_db` không ai gọi) ⇒ thêm `ptkt init-db` + hàng rào `to_regclass` cho 001/002. Cộng: hai tài liệu nói ngược code về đơn vị giá, `last_seen` đi lùi, `query_ohlcv` lệch 7 giờ, guard số dòng rỗng nghĩa, cờ `partial` sai khi lễ thứ Sáu. Viết `docs/rollout-plan.md` (3 cổng chặn + Phase 2→10 + deploy). 115 → **168 test** |

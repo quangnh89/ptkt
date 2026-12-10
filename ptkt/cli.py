@@ -43,13 +43,23 @@ def _force_utf8_output() -> None:
 
 _force_utf8_output()
 
-# The data layer reports repaired rows and unit mismatches through logging. Those
-# are facts about the market data, so they belong on screen rather than discarded.
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    stream=sys.stderr,
-)
+
+def _configure_logging() -> None:
+    """Send the data layer's log lines to stderr.
+
+    It reports repaired rows, dropped rows and unit mismatches that way, and those
+    are facts about the market data, so they belong on screen rather than discarded.
+
+    Called from the Typer callback rather than at import time: configuring the root
+    logger is a decision for a program, not for a module, and `ptkt.cli` is imported
+    by the test suite and will be imported by the bot.
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        stream=sys.stderr,
+    )
+
 
 app = typer.Typer(
     add_completion=False,
@@ -100,6 +110,7 @@ def main(
     ] = False,
 ) -> None:
     """Screener and position-sizing engine for the KT06 and KT07 methods."""
+    _configure_logging()
 
 
 # --------------------------------------------------------------------------- #
@@ -216,6 +227,33 @@ def _engine_or_exit(cfg: Config):
     return get_engine(url)
 
 
+def _retention_or_exit(engine, *, what: str) -> list[str]:
+    """Names of attached retention policies, or exit 1 if that cannot be determined.
+
+    "Could not check" is not "nothing attached". The first version caught every
+    exception here and continued with an empty list, which meant a broken check let a
+    1,270-request backfill write into a table that deletes its own history -- exactly
+    the thing the check exists to prevent.
+    """
+    from ptkt.data.db import has_timescaledb, retention_policies
+
+    try:
+        if not has_timescaledb(engine):
+            console.print(
+                "[dim]timescaledb is not installed on this database, so no retention "
+                "policy can exist.[/]"
+            )
+            return []
+        return retention_policies(engine)
+    except Exception as exc:  # noqa: BLE001 - reported and fatal, never swallowed
+        err_console.print(
+            f"[red]Could not determine whether a retention policy is attached: {exc}[/]\n"
+            f"Refusing to {what}: a 300-day policy would delete history as fast as it "
+            "is written. Fix the connection or the permissions and try again."
+        )
+        raise typer.Exit(code=1) from exc
+
+
 def _parse_day(value: str, label: str) -> date:
     # date.fromisoformat, not datetime.strptime: a calendar date has no time and no
     # zone, so building a naive datetime here would be a detour through exactly the
@@ -300,8 +338,19 @@ def ingest(
     from ptkt.data.sources._common import local_today, session_days
 
     if day is not None:
+        if count is not None:
+            err_console.print(
+                "[red]--date and --count cannot be combined.[/] "
+                "--date fetches exactly one session; --count fetches the most recent N."
+            )
+            raise typer.Exit(code=1)
         days = [_parse_day(day, "--date")]
     else:
+        # `--count 0` used to slice `[-0:]`, which in Python is the whole list, so it
+        # fetched about five sessions instead of none. A negative count was worse.
+        if count is not None and count < 1:
+            err_console.print(f"[red]--count must be at least 1, got {count}.[/]")
+            raise typer.Exit(code=1)
         end = local_today(cfg.db.local_tz_name)
         span = count if count is not None else 2
         # Reach back far enough in calendar days to find `span` weekdays.
@@ -350,7 +399,6 @@ def backfill(
         raise typer.Exit(code=1)
 
     cfg = _load_config(env_file)
-    from ptkt.data.db import retention_policies
     from ptkt.data.ingest import backfill_range
     from ptkt.data.sources import vn_cafef
     from ptkt.data.sources._common import local_today, session_days
@@ -378,11 +426,7 @@ def backfill(
     engine = _engine_or_exit(cfg)
 
     # Refuse to spend thousands of requests filling a table that deletes history.
-    try:
-        attached = retention_policies(engine)
-    except Exception as exc:  # noqa: BLE001 - a non-Timescale database is fine here
-        attached = []
-        console.print(f"[dim]Could not read retention policies ({exc}); continuing.[/]")
+    attached = _retention_or_exit(engine, what="backfill")
     if attached:
         err_console.print(
             "[red]A retention policy is still attached to: "
@@ -435,7 +479,7 @@ def probe_source(
     table.add_column("Exchanges")
     table.add_column("Median close", justify="right")
 
-    http = vn_cafef.make_session()
+    http = vn_cafef.make_session(float(cfg.cafef.timeout_sec))
     any_error = False
     for raw in [part.strip() for part in days.split(",") if part.strip()]:
         probe_day = _parse_day(raw, "date")
@@ -475,6 +519,50 @@ def probe_source(
         raise typer.Exit(code=1)
 
 
+def _print_init_report(report) -> None:
+    table = Table(title="Schema", title_justify="left")
+    table.add_column("Measure")
+    table.add_column("Value", overflow="fold")
+    table.add_row("tables present", f"{len(report.tables)}: {', '.join(report.tables)}")
+    table.add_row(
+        "ohlcv is a hypertable",
+        "[green]yes[/]" if report.ohlcv_is_hypertable else "[red]no[/]",
+    )
+    table.add_row(
+        "retention policies",
+        "[green]none[/]" if not report.retention else f"[red]{', '.join(report.retention)}[/]",
+    )
+    console.print(table)
+
+
+@app.command("init-db")
+def init_db_command(
+    env_file: Annotated[str | None, typer.Option("--env-file", help="Path to a .env file.")] = None,
+) -> None:
+    """Create the schema on a fresh database. Safe to re-run.
+
+    ⭐ This is the only command that can create the `ohlcv` hypertable. The migration
+    files cannot: 001 and 002 only alter a table that already exists, and 003 creates
+    the nine supporting tables but not `ohlcv`. So this is the first command to run
+    against a new database, before `ptkt migrate --apply`.
+
+    It creates nothing destructive and attaches no retention policy; it also detaches
+    one if it finds it.
+    """
+    cfg = _load_config(env_file)
+    engine = _engine_or_exit(cfg)
+    from ptkt.data.db import init_db
+
+    report = init_db(engine)
+    _print_init_report(report)
+    if report.retention:
+        err_console.print(
+            "[red]A retention policy is still attached.[/] Run `ptkt migrate --apply`."
+        )
+        raise typer.Exit(code=1)
+    console.print("[green]Schema is ready.[/] Next: `ptkt migrate --apply`.")
+
+
 @app.command()
 def migrate(
     apply: Annotated[
@@ -488,16 +576,23 @@ def migrate(
     alter a table that may hold your own price history, so seeing them first is the
     default rather than an option.
 
-    Order matters. 001 removes the 300-day retention policy, and until that is gone a
-    backfill is writing into a table that deletes its own history.
+    With --apply, `init_db()` runs first. That is not a convenience: on a database
+    that does not yet have `ohlcv`, 001 and 002 have nothing to alter, and before they
+    were guarded the first of them failed and stopped the run. Creating the schema
+    first makes one path work for both a fresh database and the earlier project's.
+
+    Order matters after that. 001 removes the 300-day retention policy, and until that
+    is gone a backfill is writing into a table that deletes its own history.
     """
     cfg = _load_config(env_file)
-    from ptkt.data.db import MIGRATIONS, apply_migrations, count_rows, migration_sql
+    from ptkt.data.db import MIGRATIONS, apply_migrations, count_rows, init_db, migration_sql
 
     if not apply:
         console.print(
             "[yellow]Dry run.[/] Nothing was executed. Re-run with [bold]--apply[/] to "
             "run these against the database.\n"
+            "With --apply, the schema is created first (the same work as "
+            "[bold]ptkt init-db[/]), then these files run in order.\n"
         )
         for name in MIGRATIONS:
             console.print(f"[bold cyan]── {name} ──[/]")
@@ -506,6 +601,10 @@ def migrate(
         return
 
     engine = _engine_or_exit(cfg)
+
+    console.print("Creating the schema first (init-db)...")
+    _print_init_report(init_db(engine))
+
     before = count_rows(engine, "ohlcv")
     console.print(
         f"Rows in `ohlcv` before: {before if before is not None else 'table does not exist yet'}"
@@ -528,7 +627,18 @@ def migrate(
     console.print(table)
 
     after = count_rows(engine, "ohlcv")
-    console.print(f"Rows in `ohlcv` after:  {after if after is not None else 'n/a'}")
+    console.print(
+        f"Rows in `ohlcv` after:  {after if after is not None else 'table does not exist'}"
+    )
+    # `count_rows` returns None only when the relation is absent, so a table that was
+    # there before and is gone now is a lost table, not an unreadable one. The first
+    # version treated any None as "no information" and printed success in green.
+    if before is not None and after is None:
+        err_console.print(
+            "[red]`ohlcv` existed before these migrations and does not exist now.[/] "
+            "Stop and investigate; no migration may remove that table."
+        )
+        raise typer.Exit(code=1)
     if before is not None and after is not None and after != before:
         err_console.print(
             f"[red]Row count changed: {before} -> {after}.[/] "
@@ -552,13 +662,9 @@ def db_status(
     """
     cfg = _load_config(env_file)
     engine = _engine_or_exit(cfg)
-    from ptkt.data.db import history_span, retention_policies
+    from ptkt.data.db import history_span
 
-    try:
-        attached = retention_policies(engine)
-    except Exception as exc:  # noqa: BLE001
-        attached = []
-        console.print(f"[dim]Could not read retention policies: {exc}[/]")
+    attached = _retention_or_exit(engine, what="report on stored history")
 
     if attached:
         err_console.print(

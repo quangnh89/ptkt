@@ -98,6 +98,54 @@ def test_partial_weeks_can_be_dropped_for_backtesting():
     assert weekly.empty
 
 
+def test_a_week_that_ended_on_a_holiday_friday_is_not_partial():
+    """⭐ The bug: `partial` used to mean "this week has no Friday".
+
+    2026-12-11 is a Friday. If it were a public holiday the week would end on
+    Thursday, and the first version marked that week partial for ever -- so with
+    `keep_partial=False`, the backtest path, the whole week silently vanished from the
+    data. The Vietnamese calendar has Tet and several other breaks every year, so this
+    is not a hypothetical.
+
+    A week is finished once a later session exists, whatever weekday it ended on.
+    """
+    short_week = FULL_WEEK[:4]  # Monday..Thursday; Friday the 11th did not trade
+    next_week = [(date(2026, 12, 14), 12.0, 12.0, 12.0, 12.0, 50)]
+    weekly = to_weekly(daily(short_week + next_week))
+
+    assert len(weekly) == 2
+    holiday_week = weekly.iloc[0]
+    assert (holiday_week["ts"].month, holiday_week["ts"].day) == (12, 10), "ends Thursday"
+    assert bool(holiday_week["partial"]) is False, "a later session exists, so it is done"
+
+    kept = to_weekly(daily(short_week + next_week), keep_partial=False)
+    assert (date(2026, 12, 10)) in {ts.date() for ts in kept["ts"]}, (
+        "the holiday-shortened week must survive a backtest resample"
+    )
+
+
+def test_the_newest_week_is_still_partial_until_it_reaches_friday():
+    """Guards the test above from turning every week into a complete one."""
+    weekly = to_weekly(daily(FULL_WEEK[:4]))
+    assert len(weekly) == 1
+    assert bool(weekly.iloc[0]["partial"]) is True, "nothing later exists yet"
+
+
+def test_partial_is_judged_per_symbol():
+    """One symbol being up to date must not declare another symbol's week finished."""
+    stale = daily(FULL_WEEK[:3], "STALE")
+    fresh = pd.concat(
+        [daily(FULL_WEEK, "FRESH"), daily([(date(2026, 12, 14), 1.0, 1.0, 1.0, 1.0, 1)], "FRESH")],
+        ignore_index=True,
+    )
+    weekly = to_weekly(pd.concat([stale, fresh], ignore_index=True))
+    by_symbol = {
+        (row["symbol"], row["ts"].date()): bool(row["partial"]) for _, row in weekly.iterrows()
+    }
+    assert by_symbol[("STALE", date(2026, 12, 9))] is True, "Wednesday, and nothing later"
+    assert by_symbol[("FRESH", date(2026, 12, 11))] is False, "Friday, and a later week exists"
+
+
 def test_weeks_are_split_across_a_year_boundary():
     """ISO week numbering keeps the boundary stable at New Year.
 

@@ -28,10 +28,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from importlib import resources
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlalchemy import (
@@ -51,6 +52,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.types import DateTime
+
+from ptkt.data.sources._common import HCM
 
 log = logging.getLogger(__name__)
 
@@ -115,13 +118,44 @@ MIGRATIONS: tuple[str, ...] = (
 )
 
 
+# Tables this package may be asked to count. count_rows interpolates the name into
+# SQL, which an identifier cannot be bound as a parameter, so the set of acceptable
+# names is closed rather than trusted.
+KNOWN_TABLES: frozenset[str] = frozenset(
+    {
+        "ohlcv",
+        "symbol_meta",
+        "qmv_bar",
+        "orderflow_bar",
+        "signal",
+        "recommendation",
+        "pushed_signal",
+        "bot_user",
+        "llm_call",
+        "run_log",
+    }
+)
+
+
 def count_rows(engine: Engine, table: str) -> int | None:
-    """Row count, or None if the table does not exist yet."""
-    try:
-        with engine.connect() as conn:
-            return int(conn.execute(text(f"SELECT count(*) FROM {table}")).scalar_one())
-    except Exception:  # noqa: BLE001 - a missing table is an expected answer here
-        return None
+    """Row count, or ``None`` when the table does not exist yet.
+
+    ``None`` means exactly one thing: the relation is absent. Every other problem --
+    the server being unreachable, a permission error -- is raised.
+
+    That distinction is the whole point of this function. ``ptkt migrate --apply``
+    compares the row count before and after, and an earlier version returned ``None``
+    for any exception at all; a migration that lost the table therefore produced
+    ``None != None`` -> ``False``, the guard said nothing, and the command printed
+    success in green.
+    """
+    if table not in KNOWN_TABLES:
+        raise ValueError(f"Refusing to count an unknown table: {table!r}.")
+    with engine.connect() as conn:
+        present = conn.execute(text("SELECT to_regclass(:name)"), {"name": table}).scalar()
+        if present is None:
+            return None
+        return int(conn.execute(text(f"SELECT count(*) FROM {table}")).scalar_one())  # noqa: S608
 
 
 @dataclass
@@ -167,10 +201,30 @@ def apply_migrations(
     return results
 
 
-def init_db(engine: Engine) -> None:
+@dataclass
+class InitReport:
+    """What :func:`init_db` found and did, so the CLI can show it.
+
+    Measuring the result rather than assuming it: this code path spent its first two
+    sessions never touching a server, so the command that runs it reports state
+    instead of printing "done".
+    """
+
+    tables: list[str] = field(default_factory=list)
+    ohlcv_is_hypertable: bool = False
+    retention: list[str] = field(default_factory=list)
+
+
+def init_db(engine: Engine) -> InitReport:
     """Create the tables and the hypertable, and remove any retention policy.
 
     Safe to run repeatedly. It does not drop or rewrite data.
+
+    ⭐ This is the only code in the project that can create ``ohlcv``. The migration
+    files cannot: 001 and 002 only alter a table that already exists, and 003 creates
+    the nine supporting tables but not ``ohlcv`` itself. So a new database is set up
+    here and nowhere else, which is why ``ptkt init-db`` exists and why
+    ``ptkt migrate --apply`` calls this first.
     """
     with engine.begin() as conn:
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb;"))
@@ -202,6 +256,28 @@ def init_db(engine: Engine) -> None:
         # Belt and braces: never leave a retention policy on this table.
         conn.execute(text("SELECT remove_retention_policy('ohlcv', if_exists => TRUE);"))
 
+    report = InitReport()
+    with engine.connect() as conn:
+        report.tables = sorted(
+            row[0]
+            for row in conn.execute(
+                text(
+                    "SELECT tablename FROM pg_tables "
+                    "WHERE schemaname = 'public' ORDER BY tablename"
+                )
+            ).fetchall()
+        )
+        report.ohlcv_is_hypertable = bool(
+            conn.execute(
+                text(
+                    "SELECT count(*) FROM timescaledb_information.hypertables "
+                    "WHERE hypertable_name = 'ohlcv'"
+                )
+            ).scalar_one()
+        )
+    report.retention = retention_policies(engine)
+    return report
+
 
 def history_span(engine: Engine, market: str = "vn", interval: str = "1D") -> pd.DataFrame:
     """How much history is actually stored, per symbol.
@@ -221,8 +297,30 @@ def history_span(engine: Engine, market: str = "vn", interval: str = "1D") -> pd
     return pd.DataFrame(rows, columns=["symbol", "first_ts", "last_ts", "bars"])
 
 
+def has_timescaledb(engine: Engine) -> bool:
+    """Whether the timescaledb extension is installed on this database.
+
+    Separate from :func:`retention_policies` on purpose. Without this, the callers had
+    to wrap that query in ``except Exception`` to tolerate a plain PostgreSQL server --
+    and the same clause then swallowed a real failure, so the guard that refuses to
+    backfill into a table with a retention policy passed quietly whenever the check
+    itself broke.
+    """
+    with engine.connect() as conn:
+        return bool(
+            conn.execute(
+                text("SELECT count(*) FROM pg_extension WHERE extname = 'timescaledb'")
+            ).scalar_one()
+        )
+
+
 def retention_policies(engine: Engine) -> list[str]:
-    """Names of any retention jobs still attached. Should be empty."""
+    """Names of any retention jobs still attached. Should be empty.
+
+    Call :func:`has_timescaledb` first: on a database without the extension this query
+    fails, because the information schema it reads does not exist. Any other failure
+    is a real one and is raised.
+    """
     query = text(
         "SELECT hypertable_name FROM timescaledb_information.jobs "
         "WHERE proc_name = 'policy_retention'"
@@ -282,7 +380,17 @@ def upsert_ohlcv(engine: Engine, df: pd.DataFrame, *, chunk_size: int = 5_000) -
 def upsert_symbol_meta(engine: Engine, rows: Sequence[dict[str, Any]]) -> int:
     """Record what we learned about each symbol from an ingest run.
 
-    ``first_seen`` keeps its earliest value; everything else takes the newer one.
+    ``first_seen`` keeps the earliest value it has ever been given and ``last_seen``
+    the latest. Both have to be order-independent, because the two commands that
+    write here run in opposite directions: ``ptkt ingest vn`` fetches the newest
+    sessions while ``ptkt backfill vn`` walks from 2022 forward
+    (``sources/_common.session_days`` yields oldest first), and README's quick start
+    runs ingest before backfill.
+
+    An earlier version took ``EXCLUDED.last_seen`` unconditionally. That is a plain
+    regression: after today's ingest set ``last_seen`` to today, the next backfill
+    rewound every symbol to 2022-01-13, and any later "is this symbol still trading"
+    check would have read a five-year-old date.
     """
     if not rows:
         return 0
@@ -292,15 +400,38 @@ def upsert_symbol_meta(engine: Engine, rows: Sequence[dict[str, Any]]) -> int:
             index_elements=["market", "symbol"],
             set_={
                 "exchange": stmt.excluded.exchange,
-                "last_seen": stmt.excluded.last_seen,
                 "first_seen": text(
                     "LEAST(symbol_meta.first_seen, EXCLUDED.first_seen)"
+                ),
+                "last_seen": text(
+                    "GREATEST(symbol_meta.last_seen, EXCLUDED.last_seen)"
                 ),
                 "active": stmt.excluded.active,
             },
         )
         conn.execute(stmt)
     return len(rows)
+
+
+def market_boundary(value: date | datetime, tz_name: str = HCM) -> datetime:
+    """Turn a query boundary into a timezone-aware instant in the market's own zone.
+
+    ❗A plain ``pd.Timestamp(date(...)).to_pydatetime()`` is **naive**, and PostgreSQL
+    resolves a naive literal against the session's ``TimeZone``. The VPS runs UTC, so
+    ``start=2026-01-02`` became ``2026-01-02T00:00Z`` while that session's bar is
+    stored at ``2026-01-02T00:00+07`` = ``2026-01-01T17:00Z`` -- earlier than the
+    boundary, and therefore dropped. One trading session was silently lost at each
+    end of every range.
+
+    That is the same seven-hour class of error as bug #4 of the earlier project
+    (see memory/MEMORY.md), reappearing on the read path instead of the write path.
+    Ruff's DTZ rules do not catch it because the naive value is produced by pandas
+    rather than by ``datetime``.
+    """
+    ts = pd.Timestamp(value)
+    if ts.tz is None:
+        ts = ts.tz_localize(ZoneInfo(tz_name))
+    return ts.to_pydatetime()
 
 
 def query_ohlcv(
@@ -311,13 +442,17 @@ def query_ohlcv(
     symbols: Iterable[str] | None = None,
     start: date | datetime | None = None,
     end: date | datetime | None = None,
+    tz_name: str = HCM,
 ) -> pd.DataFrame:
     """Read bars back, repairing sessions that did not trade.
 
     A Vietnamese session with no matched order can be stored as a zero price. Left
-    alone that reads as a 100% crash, so a zero close is replaced by the previous
-    close and the other legs collapse onto it. The number of repaired rows is logged,
-    because silent repair of market data is how a wrong backtest starts.
+    alone that reads as a 100% crash, so a zero price is replaced by the previous
+    close. The number of repaired rows is logged, because silent repair of market
+    data is how a wrong backtest starts.
+
+    ``start`` and ``end`` are market-calendar bounds, inclusive, and are interpreted
+    in ``tz_name`` rather than in the server's zone; see :func:`market_boundary`.
     """
     query = select(ohlcv_table).where(
         ohlcv_table.c.market == market,
@@ -327,9 +462,9 @@ def query_ohlcv(
     if symbol_list:
         query = query.where(ohlcv_table.c.symbol.in_(symbol_list))
     if start is not None:
-        query = query.where(ohlcv_table.c.ts >= pd.Timestamp(start).to_pydatetime())
+        query = query.where(ohlcv_table.c.ts >= market_boundary(start, tz_name))
     if end is not None:
-        query = query.where(ohlcv_table.c.ts <= pd.Timestamp(end).to_pydatetime())
+        query = query.where(ohlcv_table.c.ts <= market_boundary(end, tz_name))
     query = query.order_by(ohlcv_table.c.symbol.asc(), ohlcv_table.c.ts.asc())
 
     with engine.connect() as conn:
@@ -345,19 +480,51 @@ def query_ohlcv(
     return repair_zero_prices(df)
 
 
+_PRICE_COLUMNS = ("open", "high", "low", "close")
+
+
 def repair_zero_prices(df: pd.DataFrame) -> pd.DataFrame:
-    """Replace zero prices with the previous close, per symbol."""
+    """Replace zero prices with the previous close, per symbol, and drop what is left.
+
+    A Vietnamese session with no matched order can be stored as a zero price; left
+    alone it reads as a 100% crash.
+
+    Two corrections over the first version, both about what reaches an indicator:
+
+    * The repair now looks at **every** price column. Before, it only ran when some
+      ``close`` was zero, so a row with ``open = 0`` and a good ``close`` was neither
+      repaired nor counted.
+    * A row that is still unusable afterwards is **dropped**, not returned as NaN.
+      When a symbol's very first stored bar is a zero, there is no previous close to
+      carry, and ``ffill`` leaves NaN. Returning that put NaN into Ichimoku and ATR,
+      while the write path (``sources/_common.finalize``) deliberately refuses NaN --
+      so the two paths disagreed about what a usable bar is. The count of dropped
+      rows is logged, because quietly shortening a price series is how a wrong
+      backtest starts.
+    """
     if df.empty:
         return df
     out = df.copy()
-    zero_rows = int((out["close"] == 0).sum())
-    if zero_rows:
-        out["close"] = (
-            out.groupby("symbol", sort=False)["close"]
-            .transform(lambda s: s.mask(s.eq(0)).ffill())
-            .astype(float)
+    zero_rows = int((out.loc[:, list(_PRICE_COLUMNS)] == 0).any(axis=1).sum())
+    if not zero_rows:
+        return out
+
+    out["close"] = (
+        out.groupby("symbol", sort=False)["close"]
+        .transform(lambda s: s.mask(s.eq(0)).ffill())
+        .astype(float)
+    )
+    for column in ("open", "high", "low"):
+        out[column] = out[column].mask(out[column].eq(0), out["close"])
+    log.info("Repaired %d row(s) with a zero price by carrying the previous close.", zero_rows)
+
+    unusable = out.loc[:, list(_PRICE_COLUMNS)].isna().any(axis=1)
+    dropped = int(unusable.sum())
+    if dropped:
+        log.warning(
+            "Dropped %d row(s) that stayed unusable after repair (no earlier close to "
+            "carry). They would have entered the indicators as NaN.",
+            dropped,
         )
-        for column in ("open", "high", "low"):
-            out[column] = out[column].mask(out[column].eq(0), out["close"])
-        log.info("Repaired %d row(s) with a zero price by carrying the previous close.", zero_rows)
+        out = out.loc[~unusable].reset_index(drop=True)
     return out

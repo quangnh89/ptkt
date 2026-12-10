@@ -25,20 +25,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Deliberately NOT a core dependency, and deliberately not pinned to a version.
+# There is deliberately no `vnstock` extra.
 #
 # `vnstock` was removed from PyPI (404 on both the Simple and JSON APIs) and every
 # sibling project — vnstock3, vnstock-data, vnstock-ezchart, vnstock-pipeline — is
 # marked `project-status: quarantined`, which per PEP 792 means PyPI considers the
 # project generally unsafe and serves none of its files. Measured 2026-12-07.
 #
-# So this extra cannot be installed from PyPI today. It exists to document the
-# dependency the original prototype used (materials/kt06/screener/requirements.txt),
-# not to be installed. Choosing a replacement VN data source is a decision for the
-# user; see the session log in memory/sessions/.
-vnstock = [
-    "vnstock",
-]
+# An earlier revision kept the extra "as documentation". That was a trap: an extra
+# looks installable, and `pip install -e ".[vnstock]"` can only fail. CafeF covers the
+# same ground (ptkt/data/sources/vn_cafef.py), so nothing here depends on it; the
+# reasoning lives in memory/MEMORY.md, which is where a reader should find it.
 bot = [
     "python-telegram-bot>=21.9",
     "APScheduler>=3.11",

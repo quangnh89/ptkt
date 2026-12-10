@@ -18,6 +18,7 @@ pip install -e ".[dev]"
 cp .env.example .env                                 # rồi điền DATABASE_URL và NAV_VND
 
 ptkt config                      # xem cấu hình đã nhận được gì, thiếu gì
+ptkt init-db                     # dựng schema (DB trắng thì BẮT BUỘC bước này)
 ptkt migrate                     # XEM các câu SQL (chưa chạy gì)
 ptkt migrate --apply             # chạy thật — BẮT BUỘC làm trước khi nạp dữ liệu
 ptkt db-status                   # còn bao nhiêu lịch sử trong DB
@@ -25,7 +26,11 @@ ptkt ingest vn                   # nạp 2 phiên gần nhất
 ptkt backfill vn                 # nạp toàn bộ lịch sử CafeF (~1.270 phiên)
 ```
 
-❗Thứ tự `migrate --apply` **trước** `ingest`/`backfill` là quan trọng, không phải tuỳ ý. Lý do ở [§3](#3-database).
+❗Thứ tự ở trên là quan trọng, không phải tuỳ ý:
+
+- ⭐ **`init-db` là thứ **duy nhất** tạo được bảng `ohlcv`.** Ba file migration ⛔ không tạo nó: `001` và `002` chỉ **sửa** một bảng đã có, còn `003` tạo 9 bảng phụ trợ nhưng ⛔ không có `ohlcv`. ⇒ Trên một DB trắng, bỏ bước này thì ⛔ không có gì chạy được.
+- **`migrate --apply` cũng tự chạy `init-db` trước**, nên nếu bạn chạy nó thì ⛔ không cần gọi `init-db` riêng. Lệnh `init-db` tồn tại để bạn **xem** trạng thái schema mà ⛔ chưa chạm vào migration nào.
+- `migrate --apply` phải xong **trước** `ingest`/`backfill`. Lý do ở [§3c](#3c-❗retention-policy-300-ngày).
 
 ---
 
@@ -55,7 +60,7 @@ pip install -e ".[dev]"
 
 # 3. Kiểm tra
 ptkt --version                      # -> ptkt 0.1.0
-pytest -q                           # -> 115 passed
+pytest -q                           # -> 168 passed
 ruff check .                         # -> All checks passed!
 ```
 
@@ -131,6 +136,24 @@ Rồi trong `.env`:
 DATABASE_URL=postgresql+psycopg://postgres:thay-doi-mat-khau-nay@localhost:5432/stockdata
 ```
 
+Và dựng schema:
+
+```bash
+ptkt init-db
+```
+
+```
+Schema
+┌────────────────────────┬──────────────────────┐
+│ tables present         │ 2: ohlcv, symbol_meta│
+│ ohlcv is a hypertable  │ yes                  │
+│ retention policies     │ none                 │
+└────────────────────────┴──────────────────────┘
+Schema is ready. Next: `ptkt migrate --apply`.
+```
+
+Lệnh này an toàn khi chạy lại nhiều lần: nó ⛔ không `DROP`, ⛔ không ghi đè dòng nào, và ⛔ không gắn retention policy (còn tháo ra nếu gặp).
+
 ### 3c. ❗Retention policy 300 ngày
 
 Đây là phần quan trọng nhất của mục này.
@@ -148,13 +171,22 @@ ptkt migrate --apply         # chạy thật
 
 `ptkt migrate` **mặc định là dry-run**: nó in nguyên văn SQL rồi dừng. Những câu lệnh này sửa bảng có thể đang chứa lịch sử giá của bạn, nên xem trước là mặc định chứ không phải tuỳ chọn.
 
-| File | Việc | Vì sao theo thứ tự này |
+| Bước | Việc | Vì sao theo thứ tự này |
 |---|---|---|
-| `001_drop_retention.sql` | `remove_retention_policy` cho `ohlcv` + `signal` | ⭐ **Phải chạy trước tiên.** Chưa bỏ nó thì backfill là ghi vào một cái bảng tự xoá |
+| `init_db()` (tự chạy) | Tạo `ohlcv` (hypertable), `symbol_meta`, bật compression sau 365 ngày | ⭐ Thứ **duy nhất** tạo được `ohlcv`. Ba file dưới ⛔ không tạo nó |
+| `001_drop_retention.sql` | `remove_retention_policy` cho `ohlcv` + `signal` | ⭐ **Phải chạy trước hai file kia.** Chưa bỏ nó thì backfill là ghi vào một cái bảng tự xoá |
 | `002_add_market_interval.sql` | Thêm cột `market`, `interval`; đổi PK thành `(market, symbol, interval, ts)` | Khoá cũ `(symbol, ts)` không giữ được đồng thời nến ngày và nến tuần — mà KT06 bắt buộc có khung tuần |
 | `003_new_tables.sql` | 9 bảng mới (`symbol_meta`, `qmv_bar`, `signal`, `recommendation`, `pushed_signal`, `bot_user`, `llm_call`, `run_log`, `orderflow_bar`) | Dựng trên schema đã đổi xong |
 
-⛔ **Không file nào `DROP TABLE`, `DELETE` hay `TRUNCATE`** — có test ghim lại điều đó (`tests/test_db.py`). `ptkt migrate --apply` còn tự **đếm số dòng `ohlcv` trước và sau**, và báo lỗi nếu con số thay đổi.
+⭐ **`001` và `002` là migration cho DB của project cũ.** Trên một DB mới chúng ⛔ không có việc gì làm, và "không có việc gì làm" ⛔ không được là lỗi — nên cả hai được bọc bởi một kiểm tra `to_regclass` và trở thành no-op. ❗Trước khi có hàng rào đó, `001` **lỗi ngay câu lệnh đầu tiên** trên mọi bản cài mới (`remove_retention_policy` nhận một `REGCLASS`, nên gọi tên một bảng không tồn tại là lỗi `42P01` bất kể `if_exists`), và `apply_migrations` dừng lại trước cả `002` và `003`.
+
+⚠️ Nếu DB cũ của bạn **có chunk đã nén** thì `002` sẽ **dừng với một thông điệp hướng dẫn** chứ ⛔ không đổi PK: TimescaleDB ⛔ không cho thay khoá chính khi còn chunk nén. Giải nén trước rồi chạy lại:
+
+```sql
+SELECT decompress_chunk(c, true) FROM show_chunks('ohlcv') c;
+```
+
+⛔ **Không file nào `DROP TABLE`, `DELETE` hay `TRUNCATE`** — có test ghim lại điều đó (`tests/test_db.py`). `ptkt migrate --apply` còn tự **đếm số dòng `ohlcv` trước và sau**: nó báo lỗi nếu con số thay đổi, **và cũng báo lỗi nếu bảng biến mất**. ⛔ Nó không in "thành công" khi không đếm được — một phép kiểm không chạy được ⛔ không phải là một phép kiểm đã pass.
 
 ### 3d. Đo thiệt hại
 
@@ -288,6 +320,7 @@ ptkt ingest vn --source fireant
 |---|---|
 | `ptkt config` | ✅ chạy |
 | `ptkt probe-source` | ✅ chạy |
+| `ptkt init-db` | ✅ chạy |
 | `ptkt migrate` / `--apply` | ✅ chạy |
 | `ptkt db-status` | ✅ chạy |
 | `ptkt ingest vn` | ✅ chạy (nguồn `cafef`) |
@@ -305,13 +338,15 @@ ptkt ingest vn --source fireant
 
 ### ❗Điều chưa được xác minh
 
-Phải nói thẳng: **toàn bộ đường ghi vào database chưa từng chạy thật một lần nào.** Máy phát triển ⛔ không có `.env` và ⛔ không có Docker, nên `init_db`, các hàm upsert, và **cả ba file migration** chưa chạm một server PostgreSQL/TimescaleDB nào.
+Phải nói thẳng: **toàn bộ đường ghi vào database chưa từng chạy thật một lần nào.** 🔬 **MEASURED** 2026-12-10: `.env` **tồn tại nhưng rỗng** (0 dòng ⇒ ⛔ không có `DATABASE_URL`), và `docker` ⛔ không có trên máy phát triển. Nên `init_db`, các hàm upsert, và **cả ba file migration** chưa chạm một server PostgreSQL/TimescaleDB nào.
 
-Thay vào đó mọi câu lệnh SQL đã được **compile** bằng dialect `postgresql` của SQLAlchemy — bắt được tên cột sai, `ON CONFLICT` sai cú pháp, construct dialect không nhận. ⛔ **Không** bắt được: tương tác với chunk đã nén, `remove_retention_policy` có tồn tại ở TimescaleDB 2.24 hay không.
+Thay vào đó mọi câu lệnh SQL do SQLAlchemy sinh đã được **compile** bằng dialect `postgresql` — bắt được tên cột sai, `ON CONFLICT` sai cú pháp, construct dialect không nhận. ⛔ **Không** bắt được: cú pháp PL/pgSQL của các khối `DO $$` trong `001`/`002`, tương tác với chunk đã nén, `remove_retention_policy` có tồn tại ở TimescaleDB 2.24 hay không.
 
-⇒ **Lần đầu bạn chạy `ptkt migrate --apply` là lần đầu đoạn code đó gặp một database thật.** Hãy chạy `ptkt migrate` (dry-run) trước, và nếu DB đang chứa dữ liệu quý thì backup trước đã.
+❗**Và điều này đã che một lỗ hổng thật.** Vì đường ghi DB chưa chạy thật, ⛔ không ai phát hiện ra trong hai session đầu rằng ⛔ **không có cách nào dựng được một DB mới**: `init_db` ⛔ không có lệnh nào gọi tới. Quy trình mà mục [§0](#0-tóm-tắt-nhanh) này hướng dẫn **không chạy được** cho tới khi `ptkt init-db` được thêm vào (2026-12-10). ⇒ Bài học áp dụng cho cả phần còn lại của bảng này: "đã có test" ⛔ không giống "đã chạy".
 
-Danh sách đầy đủ 10 điểm chưa xác minh: `memory/sessions/20261209-1615-cafef-data-layer.md`, mục **Chưa xác minh / chưa làm**.
+⇒ **Lần đầu bạn chạy `ptkt init-db` là lần đầu đoạn code đó gặp một database thật.** Hãy chạy `ptkt migrate` (dry-run) trước để đọc SQL, và nếu DB đang chứa dữ liệu quý thì `pg_dump` trước đã.
+
+Danh sách đầy đủ các điểm chưa xác minh: session log mới nhất trong `memory/sessions/`, mục **Chưa xác minh / chưa làm**. Lộ trình mở từng điểm đó: [`docs/rollout-plan.md`](docs/rollout-plan.md), cổng **G1**.
 
 ---
 
@@ -377,8 +412,10 @@ ptkt/
     sources/
       vn_cafef.py              # ⭐ nguồn chính
       _common.py               # quy ước timestamp, enumerate ngày
-tests/                         # 115 test, ⛔ không cần DB
-docs/methodology-mapping.md    # ⭐ hợp đồng giữa code và giáo trình
+tests/                         # 168 test, ⛔ không cần DB
+docs/
+  methodology-mapping.md       # ⭐ hợp đồng giữa code và giáo trình
+  rollout-plan.md              # ⭐ lộ trình tới khi bot sống trên VPS
 memory/
   MEMORY.md                    # ⭐ dữ kiện bền; đọc file này trước
   sessions/                    # log từng lượt làm việc, kèm mục "Chưa xác minh"
@@ -386,10 +423,11 @@ materials/                     # giáo trình KT06/KT07 + project cũ (⛔ khôn
 AGENTS.md                      # luật vận hành repo
 ```
 
-Hai file nên đọc trước khi sửa bất cứ thứ gì:
+Ba file nên đọc trước khi sửa bất cứ thứ gì:
 
 - **`memory/MEMORY.md`** — những dữ kiện ⛔ không suy ra được từ code: vì sao chọn CafeF, bốn lỗi của project cũ ⛔ không được port theo, các điểm xung đột trong giáo trình đã chốt.
 - **`docs/methodology-mapping.md`** — mọi luật nghiệp vụ đều trỏ về `file:dòng` trong `materials/`. Sửa một con số trong code mà ⛔ không sửa dòng tương ứng ở đó là đang đi lệch khỏi phương pháp mà không ghi lại.
+- **`docs/rollout-plan.md`** — việc gì làm trước việc gì, và ba cổng chặn ⛔ không được vượt qua khi chưa xanh.
 
 ---
 
@@ -410,9 +448,9 @@ Hai file nên đọc trước khi sửa bất cứ thứ gì:
 
 ## 12. Bước tiếp theo
 
-Theo thứ tự, và hai việc đầu cần **bạn** quyết:
+⭐ **Lộ trình đầy đủ tới khi bot sống trên VPS nằm ở [`docs/rollout-plan.md`](docs/rollout-plan.md)** — ba cổng chặn, Phase 2→10, kế hoạch deploy, và những gì cần **bạn** quyết. Mục này chỉ là bốn việc kế tiếp:
 
 1. ❗**Xoá `login_api.txt` + `.env.debug.7z`, đổi mật khẩu QMV** ([§8](#❗việc-cần-bạn-làm-về-bảo-mật)).
 2. ❗**Quyết định phạm vi backtest** sau khi biết CafeF chỉ cho ~5 năm ([§5](#❗cafef-chỉ-lùi-tới-2022-01-13)): nhận 5 năm và ghi rõ giới hạn, hay lấy lịch sử sâu từ FireAnt?
-3. Cấp `DATABASE_URL`, chạy `ptkt migrate` → `--apply` → `db-status` → `backfill vn`. Đây cũng là lần đầu tầng ghi DB được kiểm chứng thật.
-4. **Phase 2 — engine KT06**: tự cài Ichimoku + ATR kèm **test bất biến no-look-ahead**, rồi đối chiếu đầu ra với project cũ trên cùng một ngày. Lý do phải tự viết thay vì port: `materials/stock-screener/app/src/ichimoku.py` so `chikou_span` với `close` **cùng dòng**, và nếu `pandas_ta` trả `ICS_26 = close.shift(-26)` thì mọi tín hiệu ở đó đang nhìn giá 26 phiên **trong tương lai**. Chi tiết: `memory/MEMORY.md`, section "bốn lỗi ⛔ không được port theo".
+3. Cấp `DATABASE_URL`, chạy `ptkt init-db` → `migrate --apply` → `db-status` → `backfill vn`. Đây là **cổng G1** của lộ trình, và là lần đầu tầng ghi DB được kiểm chứng thật.
+4. **Phase 2 — engine KT06**: tự cài Ichimoku + ATR kèm **test bất biến no-look-ahead** (**cổng G2**), rồi đối chiếu đầu ra với project cũ trên cùng một ngày. Lý do phải tự viết thay vì port: `materials/stock-screener/app/src/ichimoku.py` so `chikou_span` với `close` **cùng dòng**, và nếu `pandas_ta` trả `ICS_26 = close.shift(-26)` thì mọi tín hiệu ở đó đang nhìn giá 26 phiên **trong tương lai**. Chi tiết: `memory/MEMORY.md`, section "bốn lỗi ⛔ không được port theo".

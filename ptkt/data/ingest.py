@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -86,24 +86,40 @@ def stored_days(
     return {row[0] for row in rows}
 
 
-def _symbol_meta_rows(frame: pd.DataFrame, market: str) -> list[dict[str, object]]:
+def _merge_symbol_meta(
+    accumulator: dict[str, dict[str, object]], frame: pd.DataFrame, market: str
+) -> dict[str, dict[str, object]]:
+    """Fold one session's symbols into a running symbol_meta batch.
+
+    Accumulating rather than writing per day keeps a backfill to one statement at the
+    end instead of one per session. ``first_seen`` keeps the earliest timestamp seen
+    and ``last_seen`` the latest, so the result does not depend on whether the caller
+    walked the calendar forwards or backwards -- the same property the SQL upsert
+    enforces with LEAST/GREATEST.
+    """
     if frame.empty or "exchange" not in frame.columns:
-        return []
-    grouped = frame.groupby("symbol", sort=True)
-    rows: list[dict[str, object]] = []
-    for symbol, chunk in grouped:
+        return accumulator
+    for symbol, chunk in frame.groupby("symbol", sort=True):
         exchange = chunk["exchange"].dropna()
-        rows.append(
-            {
+        first = chunk["ts"].min().to_pydatetime()
+        last = chunk["ts"].max().to_pydatetime()
+        key = str(symbol)
+        existing = accumulator.get(key)
+        if existing is None:
+            accumulator[key] = {
                 "market": market,
-                "symbol": str(symbol),
+                "symbol": key,
                 "exchange": str(exchange.iloc[0]) if not exchange.empty else None,
-                "first_seen": chunk["ts"].min().to_pydatetime(),
-                "last_seen": chunk["ts"].max().to_pydatetime(),
+                "first_seen": first,
+                "last_seen": last,
                 "active": True,
             }
-        )
-    return rows
+            continue
+        existing["first_seen"] = min(existing["first_seen"], first)  # type: ignore[type-var]
+        existing["last_seen"] = max(existing["last_seen"], last)  # type: ignore[type-var]
+        if existing["exchange"] is None and not exchange.empty:
+            existing["exchange"] = str(exchange.iloc[0])
+    return accumulator
 
 
 def ingest_cafef_days(
@@ -144,11 +160,16 @@ def ingest_cafef_days(
         log.info("Nothing to do: all %d requested day(s) are already stored.", len(days))
         return report
 
-    http = vn_cafef.make_session()
+    http = vn_cafef.make_session(timeout_sec)
     consecutive_failures = 0
     unit_checked = False
+    # symbol_meta is accumulated and written once at the end. Writing it per day made
+    # a 1,270-session backfill issue 1,270 statements of ~1,100 rows each, all of them
+    # restating the same facts about the same symbols.
+    meta: dict[str, dict[str, object]] = {}
+    last_index = len(todo) - 1
 
-    for day in todo:
+    for index, day in enumerate(todo):
         try:
             result = vn_cafef.fetch_session(
                 day, session=http, base_url=base_url, timeout=timeout_sec, tz_name=tz_name
@@ -163,11 +184,16 @@ def ingest_cafef_days(
                     f"last was {day:%Y-%m-%d}. Nothing beyond that day was requested."
                 )
                 break
-            time.sleep(delay_sec)
+            if index != last_index:
+                time.sleep(delay_sec)
             continue
 
         consecutive_failures = 0
         report.note_session(result)
+
+        mismatch = result.date_mismatch
+        if mismatch:
+            report.warnings.append(mismatch)
 
         if result.present and not result.frame.empty:
             if not unit_checked:
@@ -178,12 +204,15 @@ def ingest_cafef_days(
             bars = result.frame.drop(columns=["exchange"], errors="ignore")
             report.rows_written += upsert_ohlcv(engine, bars)
             report.symbols_seen.update(result.frame["symbol"].tolist())
-            upsert_symbol_meta(engine, _symbol_meta_rows(result.frame, market))
+            _merge_symbol_meta(meta, result.frame, market)
 
         if progress is not None:
             progress(day, result)
-        time.sleep(delay_sec)
+        if index != last_index:
+            time.sleep(delay_sec)
 
+    if meta:
+        upsert_symbol_meta(engine, list(meta.values()))
     return report
 
 
@@ -198,17 +227,7 @@ def backfill_range(
     return ingest_cafef_days(engine, session_days(start, end), **kwargs)  # type: ignore[arg-type]
 
 
-def iter_sessions(
-    days: list[date],
-    *,
-    base_url: str = vn_cafef.DEFAULT_BASE_URL,
-    delay_sec: float = 1.0,
-    timeout_sec: float = 30.0,
-) -> Iterator[SessionResult]:
-    """Yield sessions without touching a database. Useful for probing the source."""
-    http = vn_cafef.make_session()
-    for day in days:
-        yield vn_cafef.fetch_session(
-            day, session=http, base_url=base_url, timeout=timeout_sec
-        )
-        time.sleep(delay_sec)
+# `iter_sessions` used to live here: it yielded sessions without touching a database.
+# Nothing ever called it -- `ptkt probe-source` does its own loop so it can render a
+# row per day as it goes -- and it silently ignored tz_name. Removed rather than
+# fixed; an unused helper that is wrong in a way no test can see is worse than none.

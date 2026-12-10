@@ -92,10 +92,33 @@ class SessionResult:
     frame: pd.DataFrame
     exchanges: dict[str, int]
     status_code: int | None = None
+    # Session dates actually found inside the archive, from its own <DTYYYYMMDD>
+    # column. Normally exactly {day}; see `date_mismatch`.
+    dates: frozenset[date] = frozenset()
 
     @property
     def rows(self) -> int:
         return len(self.frame)
+
+    @property
+    def date_mismatch(self) -> str | None:
+        """A description of the archive holding a session other than the one asked for.
+
+        Bars are dated from the file's own column rather than from the request, which
+        is right -- but the first version then stored them without a word. Asking for
+        2026-12-08 and receiving 2026-12-04 wrote bars for the 4th, said nothing, and
+        left the 8th missing; a resumable backfill reads what is stored to decide what
+        to skip (``ingest.stored_days``), so it would have re-requested that day on
+        every single run, for ever.
+        """
+        if not self.dates or self.dates == {self.day}:
+            return None
+        listed = ", ".join(d.isoformat() for d in sorted(self.dates))
+        return (
+            f"The archive served for {self.day:%Y-%m-%d} contains session(s) {listed}. "
+            "Bars were dated from the file, so nothing was stored under the wrong day, "
+            f"but {self.day:%Y-%m-%d} itself is still missing."
+        )
 
 
 def session_url(day: date, base_url: str = DEFAULT_BASE_URL) -> str:
@@ -120,12 +143,17 @@ def exchange_from_filename(name: str) -> str | None:
     return None if exchange == "SOLIEUGD" else exchange
 
 
-def make_session() -> requests.Session:
-    """A requests session primed the way CafeF expects."""
+def make_session(timeout: float = 30.0) -> requests.Session:
+    """A requests session primed the way CafeF expects.
+
+    ``timeout`` applies to the warm-up request; pass ``CAFEF_TIMEOUT_SEC`` so the one
+    request this module makes outside ``fetch_session`` obeys the same setting as the
+    rest.
+    """
     session = requests.Session()
     session.headers.update(_HEADERS)
     try:
-        session.get(_WARMUP_URL, timeout=30)
+        session.get(_WARMUP_URL, timeout=timeout)
     except requests.RequestException as exc:  # pragma: no cover - network dependent
         # The warm-up only sets cookies; the archive has been observed to work
         # without it, so a failure here is worth a note and nothing more.
@@ -215,6 +243,7 @@ def fetch_session(
     if response.status_code == 404:
         log.debug("No CafeF archive for %s (404) - treating as a non-trading day.", day)
         return SessionResult(day, False, empty_frame(), {}, response.status_code)
+
     if response.status_code != 200:
         raise CafefError(
             f"CafeF returned HTTP {response.status_code} for {day:%Y-%m-%d} ({url})."
@@ -230,7 +259,11 @@ def fetch_session(
             f"(content-type {response.headers.get('content-type')!r})."
         ) from exc
 
-    return SessionResult(day, True, frame, per_exchange, response.status_code)
+    dates = frozenset(ts.date() for ts in frame["ts"]) if not frame.empty else frozenset()
+    result = SessionResult(day, True, frame, per_exchange, response.status_code, dates)
+    if result.date_mismatch:
+        log.warning("%s", result.date_mismatch)
+    return result
 
 
 def check_price_unit(frame: pd.DataFrame, price_unit: str) -> list[str]:
@@ -251,16 +284,19 @@ def check_price_unit(frame: pd.DataFrame, price_unit: str) -> list[str]:
         return []
     median = float(close.median())
     problems: list[str] = []
+    # The bounds are wider than the typical range on purpose: this check exists to
+    # catch a 1000x mistake, not to police an unusual penny stock. The message quotes
+    # the bound actually applied, so it cannot drift away from the code.
     if price_unit == "KVND":
         if not (0.1 <= median <= 2_000):
             problems.append(
                 f"PRICE_UNIT=KVND but the median close is {median:,.2f}; "
-                "thousands of dong should land roughly between 1 and 1,000."
+                "thousands of dong should land between 0.1 and 2,000."
             )
     elif price_unit == "VND":
         if not (100 <= median <= 2_000_000):
             problems.append(
                 f"PRICE_UNIT=VND but the median close is {median:,.2f}; "
-                "dong prices should land roughly between 1,000 and 1,000,000."
+                "dong prices should land between 100 and 2,000,000."
             )
     return problems
