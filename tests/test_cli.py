@@ -13,6 +13,7 @@ page, so the CLI forces UTF-8 on its streams; without that the output is unreada
 
 from __future__ import annotations
 
+import pathlib
 import subprocess
 import sys
 
@@ -218,3 +219,31 @@ def test_vietnamese_output_survives_a_subprocess():
     assert "Phase 2" in text
     # The em dash is the character that gets replaced under cp1252.
     assert "—" in text
+
+
+def test_resample_weekly_is_a_real_command():
+    """KT06 screens on the weekly frame, so weekly bars have to exist in the database.
+
+    `to_weekly` has existed in ptkt/data/resample.py since 2026-12-09 but nothing ever
+    wrote its output: `sessions` and `partial` were not columns of `ohlcv`, so a
+    resampled bar could not be stored without losing the one fact that distinguishes
+    an in-progress week from a finished one. This command is the write path.
+    """
+    names = {command.name for command in app.registered_commands}
+    assert "resample-weekly" in names
+    assert "resample-weekly" not in _PENDING, "it is implemented, not pending"
+
+
+def test_resample_weekly_is_not_wired_into_ingest():
+    """⛔ Deliberate separation, pinned so a later turn does not read it as missing.
+
+    Rebuilding the week a newly ingested session falls into means deciding how far
+    back to re-read, and that rule has never been checked against a real calendar.
+    Guessing it would silently produce weeks missing their first days. Phase 2 owns
+    that decision; until then the rebuild is an explicit command.
+    """
+    source = (pathlib.Path(__file__).resolve().parent.parent / "ptkt" / "data" / "ingest.py").read_text(
+        encoding="utf-8"
+    )
+    assert "to_weekly" not in source
+    assert "resample" not in source.replace("# ", "")

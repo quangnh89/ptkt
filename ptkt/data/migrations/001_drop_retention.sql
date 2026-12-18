@@ -1,5 +1,12 @@
 -- 001_drop_retention.sql
 --
+-- ⭐ LEGACY-ONLY as of 2026-12-15. On a database created by `ptkt init-db` this file
+-- does nothing and always will: that database has no timescaledb extension, so the
+-- guard below returns immediately. It is kept, rather than deleted, because
+-- DATABASE_URL may still be pointed at the earlier project's TimescaleDB, where the
+-- policy this removes deletes history faster than a backfill can write it -- and
+-- because deleting the file would delete the record of how that was found.
+--
 -- Remove the retention policies the earlier project attached to both tables.
 --
 -- Evidence: materials/stock-screener/app/src/models/timescaledb/ohlcv.py:76 and

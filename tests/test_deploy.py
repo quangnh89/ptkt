@@ -148,11 +148,54 @@ def test_the_build_context_is_the_repository_root(compose):
     assert build["dockerfile"] == "deploy/Dockerfile"
 
 
-def test_the_database_image_is_pinned(compose):
-    """The migration guards were written against this version's behaviour for
-    remove_retention_policy and decompress_chunk. `latest` would move under them.
+def test_the_database_image_is_plain_pinned_postgres(compose):
+    """Plain PostgreSQL, pinned.
+
+    ⛔ Not timescale/timescaledb: `ohlcv` is partitioned by interval
+    (ptkt/data/db.py) and a hypertable is itself a time partitioning, so the two
+    cannot be combined. ⭐ alpine is correct here -- PostgreSQL is C and the musl
+    build is official. The "never alpine" rule in memory/MEMORY.md is about the
+    Python image, where pandas and numpy have no musl wheels.
+
+    Pinned because a major-version change cannot read an existing data directory.
     """
-    assert compose["services"]["db"]["image"] == "timescale/timescaledb:2.24.0-pg17"
+    assert compose["services"]["db"]["image"] == "postgres:17-alpine"
+
+
+def test_no_timescale_parameters_are_passed_to_postgres(compose):
+    """A stock PostgreSQL refuses to start when given an unknown parameter.
+
+    `timescaledb.max_background_workers` was in this command list while the image
+    was TimescaleDB. Left behind, it turns the database into a container that exits
+    immediately, with the reason buried in the log.
+    """
+    command = " ".join(str(part) for part in compose["services"]["db"]["command"])
+    assert "timescaledb" not in command
+
+
+def test_the_server_allows_more_connections_than_the_pools_can_open(compose):
+    """❗Two numbers in two different files that have to agree.
+
+    SQLAlchemy pools per process. The production shape is three processes -- bot,
+    scheduler, and a CLI command -- so the ceiling is 3 x (POOL_SIZE +
+    POOL_MAX_OVERFLOW) from ptkt/data/db.py, and it has to stay under the server's
+    max_connections here. SQLAlchemy's own defaults (5 + 10) would make that ceiling
+    45 against 25, and the failure arrives under load rather than at startup, which
+    is why this is pinned rather than left to a comment.
+    """
+    from ptkt.data.db import POOL_MAX_OVERFLOW, POOL_SIZE
+
+    command = [str(part) for part in compose["services"]["db"]["command"]]
+    setting = next(part for part in command if part.startswith("max_connections="))
+    max_connections = int(setting.split("=")[1])
+
+    processes = 3  # bot, scheduler, and one CLI invocation
+    ceiling = processes * (POOL_SIZE + POOL_MAX_OVERFLOW)
+    assert ceiling < max_connections, (
+        f"{processes} processes can open {ceiling} connections but the server allows "
+        f"{max_connections}. Raise max_connections or lower POOL_SIZE/"
+        "POOL_MAX_OVERFLOW in ptkt/data/db.py."
+    )
 
 
 def test_application_services_wait_for_a_healthy_database(compose):

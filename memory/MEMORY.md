@@ -47,6 +47,72 @@ Những lựa chọn này ⛔ không suy ra được từ code, và chúng đị
 
 ---
 
+## Quyết định bổ sung, 2026-12-15
+
+Người dùng hỏi *"PostgreSQL liệu quá nặng không? < 100 user thì dùng engine nhẹ hơn có nên hơn không?"*, rồi bổ sung *"dữ liệu OHLCV chỉ cần lưu 200 nến là vừa (dựa vào công thức Ichimoku)"* và *"nến ngày nến tháng cần có bảng riêng"*.
+
+| Chủ đề | Lựa chọn |
+|---|---|
+| Engine SQL | ⭐ **Giữ PostgreSQL**, ⛔ không đổi sang SQLite/DuckDB/MySQL |
+| DB của project cũ | **Bắt đầu sạch**, ⛔ không migrate từ DB cũ |
+| Phạm vi lượt này | **Hạ tune + TimescaleDB thành tuỳ chọn** |
+| Lưu trữ | ⭐ **Giữ đủ 5 năm trên đĩa**; giới hạn ở **đường đọc**, ⛔ không ở đường lưu |
+| Tách khung thời gian | ⭐ **LIST partition** theo `interval` — bảng vật lý riêng, một bảng logic |
+| Khung thời gian lưu | **1D + 1W**, ⛔ không 1M |
+
+⇒ Hệ quả đã cài: `ohlcv` partition thành `ohlcv_1d`/`ohlcv_1w` + hai cột `sessions`/`partial`; `query_ohlcv(lookback=N)`; pool tường minh; `postgres:17-alpine`; lệnh `ptkt resample-weekly`. Chi tiết: `sessions/20261215-1113-read-shallow-store-deep.md`.
+
+### ⛔ Vì sao không đổi sang một engine nhẹ hơn
+
+❗**Số user ⛔ không liên quan tới định cỡ DB.** Người dùng Telegram ⛔ không kết nối tới database — chỉ `bot`, `scheduler` và CLI kết nối. 100 user hay 1 user thì số kết nối **không đổi**. ⛔ Đừng để câu hỏi "bao nhiêu user" dẫn tới một quyết định về engine.
+
+| Engine | Lý do chặn — là **kiến trúc**, ⛔ không phải dung lượng |
+|---|---|
+| **SQLite** | **Một writer tại một thời điểm**, mà Phase 6–8 có `bot` **và** `scheduler` cùng ghi. Thêm: ⛔ không có `timestamptz` (mà lỗi đắt nhất của project cũ đúng là lệch múi giờ), ⛔ không có `numeric` chính xác (mà hệ này tính **tiền**) |
+| **DuckDB** | **Chỉ một tiến trình mở được ở chế độ ghi** — giới hạn **thiết kế**, ⛔ không phải tham số tune |
+| **MySQL/MariaDB** | ⛔ Không nhẹ hơn đáng kể; `jsonb` và ngữ nghĩa timezone đều kém hơn |
+
+✅ REPO: schema dùng `jsonb` (6 cột), `timestamptz` (11 cột), `numeric` (nhiều), `ON CONFLICT … LEAST/GREATEST` ⇒ đổi engine là **viết lại tầng dữ liệu**. ⛔ **Đừng hỏi lại câu này** — trả lời đầy đủ bằng số ở `docs/server-sizing.md` §0.1–§0.2.
+
+### ⭐ Lưu sâu / đọc nông
+
+🔬 `query_ohlcv` trước 2026-12-15 ⛔ **không có giới hạn số nến**: `scan` đọc 1.274 mã × 1.270 phiên = 1,62 M dòng ⇒ frame **169,7 MB** ⇒ đỉnh RSS **482,5 MB**. Với `lookback=250`: 318.500 dòng ⇒ frame ⚠️ **~33 MB** ⇒ đỉnh RSS ⚠️ **~150 MB**.
+
+⇒ Lịch sử đầy đủ trên đĩa chỉ tốn ~300 MB (rẻ); RAM mới là thứ đắt. ⭐ **Giới hạn ở đường đọc, ⛔ không ở đường lưu.**
+
+❗**Cài bằng `row_number()`, ⛔ không bằng phép trừ ngày.** "250 **phiên** trước" ⛔ không bằng "250 **ngày lịch** trước" — VN có Tết và nhiều kỳ nghỉ. Phép trừ ngày lấy **thiếu** nến ở những mã có lịch sử ngắt quãng, và nó ⛔ **không báo lỗi**.
+
+❗**Ichimoku cần 78 nến, nhưng gate của hệ này là 250.** Phép tính của người dùng đúng (tenkan 9 / kijun 26 / senkou B 52, lùi 26 ⇒ 78). Nhưng `MIN_BARS_DAILY=250` là gate của **KT07**, ⛔ không rút từ Ichimoku; và **lưu** 200 nến tái tạo đúng **lỗi #3** bên dưới (300 ngày ≈ 205 phiên, và 200 < 205). ⇒ ⛔ Đừng hạ `MIN_BARS_DAILY` "theo công thức Ichimoku".
+
+### ⛔ Vì sao không lưu nến tháng `1M`
+
+⚠️ 5 năm CafeF chỉ cho **~60 nến tháng/mã**, **dưới** cả 52 chu kỳ của senkou B ⇒ Ichimoku khung tháng ⛔ **không dùng được** với nguồn hiện tại. Thêm `1M` là thêm một partition rỗng nghĩa.
+
+### ⭐ alpine: OK cho PostgreSQL, ⛔ KHÔNG OK cho Python
+
+| Image | alpine? | Vì sao |
+|---|---|---|
+| `postgres:17-alpine` | ✅ **OK** | PostgreSQL là C, build cho musl bình thường |
+| `python:3.11-slim` | ⛔ **Không alpine** | pandas/numpy ⛔ **không có wheel musl** ⇒ pip build từ nguồn: image phình, build hàng chục phút, dễ hỏng |
+
+❗Luật "⛔ không alpine" ghi ở các section khác **chỉ áp cho image Python**. ⛔ Đừng "thống nhất" hai image này.
+
+### ⭐ Thay schema lúc này **miễn phí** — vì G1 chưa mở
+
+PostgreSQL ⛔ **không có** `ALTER TABLE … PARTITION BY`: chuyển một bảng đã tồn tại sang partitioned đòi tạo bảng mới rồi chép dữ liệu. Nhưng 🔬 **G1 chưa từng mở** ⇒ ⛔ không có `ohlcv` nào tồn tại ở bất cứ đâu ⇒ `init_db` tạo nó partitioned ngay từ đầu, ⛔ không migration, ⛔ không dump-and-reload.
+
+❗**Bài học, ⛔ không phải may mắn lặp lại được:** sau khi G1 mở, mọi thay đổi schema kiểu này đều **đắt**. ⇒ Việc gì về hình dạng bảng mà còn phân vân thì quyết **trước** khi mở G1.
+
+### ❗Pool kết nối: một con số tôi đã phải rút lại
+
+🔬 `ptkt/data/db.py` trước 2026-12-15: `create_engine(db_url, future=True)` — ⛔ không cấu hình pool ⇒ mặc định `QueuePool` là `pool_size=5, max_overflow=10` = **15 kết nối/tiến trình**, × 3 tiến trình = trần **45**.
+
+⇒ Đề xuất "hạ `max_connections` 25 → 10" của tôi là **sai**: nó sẽ cho `FATAL: sorry, too many clients already`. ⭐ **Cách đúng: đặt pool tường minh và nhỏ ở phía ứng dụng** (`POOL_SIZE=2`, `POOL_MAX_OVERFLOW=3` ⇒ trần 3 tiến trình = 15 < 25), kèm `pool_pre_ping=True` (bắt buộc với bot 24/7: kết nối nằm im qua đêm bị cắt, truy vấn **đầu tiên** sau đó fail) và `pool_recycle=3600`.
+
+❗**Bài học tổng quát:** một con số ở `deploy/` mà ⛔ không đọc code sinh ra tải thì là **đoán**. `tests/test_deploy.py::test_the_server_allows_more_connections_than_the_pools_can_open` giờ ghim **cả hai nửa**.
+
+---
+
 ## Nguồn OHLCV chứng khoán VN = **CafeF**. `vnstock` đã bị loại khỏi hệ thống
 
 ⭐ Sửa tại chỗ 2026-12-09: section này trước đây ghi "Phase 1 đang bị chặn". **Blocker đã được dỡ** — không phải bằng cách giải quyết `vnstock`, mà bằng cách không cần tới nó nữa.
@@ -93,7 +159,7 @@ Khảo sát 2026-12-09. Project cũ có code chạy thật và **cài đủ 5 t�
 |---|---|---|---|
 | 1 | **Nghi vấn look-ahead 26 phiên ở Chikou** | `app/src/ichimoku.py:419` đổi tên `ICS_26`→`chikou_span`, rồi `:118-123`, `:531`, `:543` so `chikou_span` với `close` **cùng dòng** | Chikou Span là giá đóng cửa vẽ **lùi** 26 phiên. Nếu `ICS_26 = close.shift(-26)` thì mỗi dòng đang nhìn giá 26 phiên **tương lai** ⇒ `early`, `KM1`, `KJ1` và mọi chuỗi golden/silver đều sai, backtest lạc quan vô nghĩa. So sánh đúng: `close[t]` với `close[t-26]`, ghi tại dòng `t` |
 | 2 | **`fillna(0)` làm trần mây thành 0** | `app/src/ichimoku.py:427` | `close > kumo_top` thành `close > 0` = **luôn đúng** ⇒ `KM2`/`KJ2` nổ giả khi mây chưa tính được |
-| 3 | **Retention policy xoá dữ liệu > 300 ngày** | `models/timescaledb/ohlcv.py:76` và `.../signal.py:62`; comment `questdb/ohlcv.py:49` nói rõ "tối ưu cho 300 ngày" ⇒ **cố ý** | 300 ngày lịch ≈ 205 phiên — **thấp hơn** gate `MIN_BARS_DAILY=250` của chính hệ này |
+| 3 | **Retention policy xoá dữ liệu > 300 ngày** | `models/timescaledb/ohlcv.py:76` và `.../signal.py:62`; comment `questdb/ohlcv.py:49` nói rõ "tối ưu cho 300 ngày" ⇒ **cố ý** | 300 ngày lịch ≈ 205 phiên — **thấp hơn** gate `MIN_BARS_DAILY=250` của chính hệ này. ⭐ 2026-12-15: lỗi này **suýt tái sinh** qua đề xuất "chỉ lưu 200 nến" — xem "Quyết định bổ sung, 2026-12-15" |
 | 4 | **Bar ngày lưu lệch 7 giờ** | `cafef_reader.py:43` tạo `ts` với `utc=True` trong khi `ohlcv.py:32` ghi chú cột lưu "00:00:00+07:00" | Lệch ranh giới phiên, sai resample D→W, sai cả "nến mới nhất" |
 
 ⚠️ Lỗi #1 vẫn **UNVERIFIED** ở phần "pandas_ta làm gì": 🔬 **MEASURED** 2026-12-09 cả ba nhánh `raw.githubusercontent.com/twopirllc/pandas-ta/{main,master,development}/.../ichimoku.py` trả **404**, và `www.pandas-ta.dev` ⛔ không phân giải DNS. ⇒ Thiết kế ⛔ **không phụ thuộc** vào câu trả lời: tự cài Ichimoku, và **test bất biến** (cắt dữ liệu ở `t` → giá trị tại `t` không đổi) chứng minh code mới đúng mà không cần biết `pandas_ta` làm gì.
@@ -254,7 +320,7 @@ Con số đầy đủ: `docs/server-sizing.md`. Runbook: `docs/deployment.md`. �
 | Build context khi ⛔ không có `.dockerignore` | **275 MB** (`.venv` 207, `materials` 36, `.git` 32) so với ~3 MB source |
 | Backfill 1.270 phiên | 42–85 phút tuỳ delay; tải về chỉ **19,1 MB** ⇒ băng thông ⛔ không phải ràng buộc |
 
-⇒ Cấu hình chốt: **2 vCPU / 4 GB / 40 GB** để mở G1; **2 vCPU / 8 GB / 80 GB** cho production Phase 6–8.
+⭐ **Sửa tại chỗ 2026-12-15 — cấu hình chốt đã hạ:** **2 vCPU / 4 GB / 40 GB** để mở G1, và ⭐ **4 GB cũng đủ cho production** (⛔ không còn là 8 GB). Hai việc làm nên điều đó: `shared_buffers` 1GB → 256MB (**~770 MB** resident, là phần thật) và `query_ohlcv(lookback=250)` (⚠️ **~330 MB** phía ứng dụng, là ước tính tỉ lệ). ⚠️ Con số đỉnh `scan` **~150 MB** là **tỉ lệ từ** 482,5 MB đo được, ⛔ **không** phải một phép đo mới.
 
 ⭐⭐ **Ba luật vận hành ⛔ không được bỏ**, mỗi luật đã có test hoặc đã nằm trong artifact:
 
@@ -265,6 +331,33 @@ Con số đầy đủ: `docs/server-sizing.md`. Runbook: `docs/deployment.md`. �
 ⚠️ Ngoài ra, ⛔ **không có timer `ingest`** trong `deploy/systemd/` — cố ý. Giờ chạy phụ thuộc phép đo "CafeF công bố zip lúc mấy giờ", mà phép đo đó ⛔ chưa làm. Một giờ đoán cho ra một job "thành công mà ⛔ không tải gì", tệ hơn ⛔ không có job.
 
 ⚠️ `python:3.11-slim` rất có thể ⛔ **không** có `tzdata`, mà `ZoneInfo("Asia/Ho_Chi_Minh")` cần nó ⇒ `deploy/Dockerfile` cài `tzdata` **vô điều kiện**. ⚠️ UNVERIFIED là slim có sẵn hay không (⛔ không pull được image ở đây), nhưng cài thì đúng ở cả hai trường hợp.
+
+⭐ **Sửa tại chỗ 2026-12-15 — image database đổi thành `postgres:17-alpine`.** TimescaleDB ⛔ không còn nằm trên đường mặc định, vì `ohlcv` được LIST partition theo `interval` và ⚠️ `create_hypertable` gần như chắc chắn ⛔ không nhận một bảng đã declarative-partitioned. Hai hệ quả phải nhớ:
+
+- ❗`timescaledb.max_background_workers` **đã bị gỡ** khỏi `command:`. Một tham số lạ làm PostgreSQL thuần **từ chối khởi động** ⇒ nếu ai đó thêm lại một tham số `timescaledb.*` mà không đổi image thì `make up` **không bao giờ healthy**. `tests/test_deploy.py::test_no_timescale_parameters_are_passed_to_postgres` ghim.
+- ⭐ `has_timescaledb()`, `_retention_or_exit`, và hai file `001`/`002` (đổi nhãn **legacy-only**) được **giữ lại cố ý** — rẻ, đã có test, và là đường duy nhất gỡ retention policy 300 ngày khi trỏ vào DB cũ. ⛔ Đừng dọn chúng đi.
+
+### Khảo giá VPS, 2026-12-18 — chi phí bằng đồng
+
+Dự toán đầy đủ: `docs/server-sizing.md` **§10**. Đây là những dữ kiện mà session sau cần **mà ⛔ không phải mở file**:
+
+| Dữ kiện | Nguồn |
+|---|---|
+| ❗**Nhân Hòa có HAI dòng VPS**, và dòng SSD đắt hơn **2,74 triệu đ/năm** mà cấu hình **yếu hơn** (SSD D: 4 core/3 GB/60 GB = 549.000 đ · NVMe C: 3 core/**4 GB**/55 GB = 321.000 đ) | ✅ WEB 2026-12-18, hai URL ở §10.1 |
+| ⭐ Gói khớp §1 là **NVMe Cloud VPS C**, 4 GB ở **mức cơ sở**. ⛔ Gói B ("Phổ biến") chỉ 2,5 GB — **dưới** sàn | ✅ WEB |
+| ⚠️ RAM tặng thêm **chỉ có khi cam kết 12 tháng** ⇒ ⛔ **đừng tính vào năng lực** | ✅ WEB |
+| ⚠️ Nhân Hòa **đắt gần gấp đôi** quốc tế (Hetzner CX23 cùng cấu hình ≈ €5,99) | ✅ WEB |
+| ⭐ Hoàn tiền **30 ngày** ⇒ dùng nó để đặt **cam kết tiền sau phép đo** | ✅ WEB |
+
+⭐⭐ **Khoản Claude API ngang tiền server**, và nó là một **quyết định kỹ thuật**, ⛔ không phải quyết định mua sắm:
+
+- ⚠️ ~600 lượt/tháng trên `claude-opus-5-5` ≈ **$9,5–16,3/tháng**, tức ngang hoặc hơn 321.000 đ tiền VPS.
+- ❗**Cache mặc định 5 phút gần như ⛔ không bao giờ trúng** ở tần suất ~20 lượt/ngày (trung bình **72 phút** giữa hai lượt). ⇒ Phải đặt `cache_control: {"type": "ephemeral", "ttl": "1h"}`; tiết kiệm ⚠️ ~180 k đ/tháng, **nhiều hơn** chênh lệch giữa hai gói VPS. Kiểm bằng `usage.cache_read_input_tokens` — bằng 0 qua nhiều lượt nghĩa là cache hỏng.
+- **Token đầu ra chiếm 76% chi phí mỗi lượt** ⇒ đòn bẩy là **độ dài bản tin**, ⛔ không phải độ dài system prompt. Rút ngắn system prompt là tối ưu nhầm chỗ.
+
+❗**Quyết định "đặt ở Việt Nam" vẫn ⚠️ chưa được đo.** Lý do ghi ngày 2026-12-10 là "gần CDN CafeF", nhưng §8 liệt kê chính nó là một con số chưa đo, và 🔬 tải trọng thật chỉ là **một file 19,1 MB/ngày** ⇒ độ trễ gần như vô nghĩa. ⭐ Lý do **thật sự mạnh** để ở VN là **rủi ro CafeF chặn/giới hạn IP nước ngoài** — cũng ⚠️ chưa đo, nhưng 🔬 2026-12-09 đã gặp host tạm không tới được sau ~31 request **ngay từ IP trong nước**. ⇒ ⛔ Đừng ghi "ở VN vì độ trễ" như thể đã đo.
+
+⚠️ **Giá mau hỏng.** §10 mang hạn dùng **2027-06-18**; sau mốc đó ⛔ đừng tin con số trong file, mở lại URL.
 
 ---
 
@@ -279,7 +372,8 @@ Con số đầy đủ: `docs/server-sizing.md`. Runbook: `docs/deployment.md`. �
 - ⛔ Mọi mốc thời gian phải đi qua `LOCAL_TZ`; VPS chạy UTC. Ruff đã bật rule `DTZ` để chặn `datetime` không timezone.
 - Console Windows dùng cp1252 → `ptkt/cli.py` gọi `_force_utf8_output()` khi import, nếu không thì output tiếng Việt bị méo. 🔬 **MEASURED**: không reconfigure thì dấu gạch dài ra `\x97` thay vì `\xe2\x80\x94`.
 - ⚠️ **Ruff rule `DTZ` ⛔ không bắt được datetime naive do pandas sinh.** 🔬 2026-12-10: `pd.Timestamp(date(...)).to_pydatetime()` cho một datetime **naive** mà `DTZ` cho qua, và PostgreSQL diễn giải nó theo `TimeZone` của session (UTC trên VPS) ⇒ lệch 7 giờ. Đã sửa bằng `db.market_boundary()`. ⇒ Mọi mốc đi vào một query phải qua hàm đó hoặc `sources/_common.daily_bar_ts`, ⛔ không tin `DTZ` một mình.
-- ⚠️ **`.env` tồn tại nhưng RỖNG** (🔬 **MEASURED** 2026-12-10: 0 dòng). Nên vẫn ⛔ không có `DATABASE_URL`, và `docker` ⛔ không có trên máy này ⇒ cổng **G1** của `docs/rollout-plan.md` vẫn đóng. ⭐ Từ 2026-12-10 **đã có artifact** (`deploy/`, `Makefile`, `.dockerignore`) nên thứ còn thiếu để mở G1 ⛔ không còn là code, mà là **một máy có Docker** cộng một `.env` đã điền.
+- ⚠️ **`.env` tồn tại nhưng RỖNG** (🔬 **MEASURED** 2026-12-10, kiểm lại 2026-12-15 ⛔ không đổi: 0 dòng). Nên vẫn ⛔ không có `DATABASE_URL`, và `docker` ⛔ không có trên máy này ⇒ cổng **G1** của `docs/rollout-plan.md` vẫn đóng. ⭐ Từ 2026-12-10 **đã có artifact** (`deploy/`, `Makefile`, `.dockerignore`) nên thứ còn thiếu để mở G1 ⛔ không còn là code, mà là **một máy có Docker** cộng một `.env` đã điền.
+- ⚠️ **`make` cũng ⛔ KHÔNG có trên máy này** (🔬 **MEASURED** 2026-12-10: `command -v make` → rỗng). ⇒ ⛔ **Không một `make` target nào từng chạy.** `Makefile` được kiểm gián tiếp: chạy thẳng các lệnh mà nó bọc, cộng `tests/test_deploy.py::test_every_makefile_recipe_line_starts_with_a_tab`. ❗⛔ Đừng viết "`make test` đã chạy" ở bất cứ đâu — tôi đã viết sai câu đó một lần.
 - ⚠️ **`pip wheel` ⛔ không chạy được trong `.venv` này**: 🔬 2026-12-10 báo `invalid command 'bdist_wheel'` vì package `wheel` ⛔ không được cài, và `pip wheel` không có `--no-build-isolation` thì phải tải qua mạng. ⇒ Muốn kiểm **cái gì được đóng gói** thì dùng `python -c "import setuptools; setuptools.setup()" build_py --build-lib <dir>` — thuần offline và trả lời đúng câu hỏi đó.
 - `PyYAML` nằm trong extra `dev` (⛔ không phải dependency runtime): `tests/test_deploy.py` **parse** `deploy/docker-compose.yml` chứ ⛔ không grep chuỗi. Lý do: file đó ⛔ không chạy được trên máy này, nên nếu cũng ⛔ không parse được thì nó ⛔ **không có phép kiểm nào**.
 
@@ -293,3 +387,5 @@ Con số đầy đủ: `docs/server-sizing.md`. Runbook: `docs/deployment.md`. �
 | [20261209-1615-cafef-data-layer.md](sessions/20261209-1615-cafef-data-layer.md) | done | Khảo sát project cũ `materials/stock-screener`; dỡ blocker `vnstock` bằng CafeF; chặn hai file credential khỏi git; dựng `ptkt/data/` (db, 3 migration, CafeF reader, resample D→W, ingest+backfill resume được) + 4 lệnh CLI mới; 111 test. 🔬 Đo được CafeF chỉ lùi tới **2022-01-13** |
 | [20261210-1027-review-fixes-and-rollout-plan.md](sessions/20261210-1027-review-fixes-and-rollout-plan.md) | done | Code review toàn bộ code đã có → 22 phát hiện; sửa hết P0→P3. ❗Lớn nhất: ⛔ không có đường dựng DB mới (`init_db` không ai gọi) ⇒ thêm `ptkt init-db` + hàng rào `to_regclass` cho 001/002. Cộng: hai tài liệu nói ngược code về đơn vị giá, `last_seen` đi lùi, `query_ohlcv` lệch 7 giờ, guard số dòng rỗng nghĩa, cờ `partial` sai khi lễ thứ Sáu. Viết `docs/rollout-plan.md` (3 cổng chặn + Phase 2→10 + deploy). 115 → **168 test** |
 | [20261210-1128-server-sizing-and-dockerization.md](sessions/20261210-1128-server-sizing-and-dockerization.md) | done | Định cỡ server + Docker hoá, theo yêu cầu của người dùng. Viết `docs/server-sizing.md` (2 vCPU / 4–8 GB / 40–80 GB, bảng RAM quy từ số đo, tune PostgreSQL, cài gì lên host) và `docs/deployment.md` (runbook). Dựng `deploy/` thật: Dockerfile multi-stage non-root, compose với `service_healthy` + `profiles` + ⛔ không publish 5432, systemd, `backup.sh`, `Makefile`, `.dockerignore`. ❗Tìm và sửa một lỗi đóng gói: 🔬 **0 / 3** file migration `.sql` ⛔ không được đóng gói ⇒ `ptkt migrate` sẽ raise trong container. Bỏ `ccxt` (39 MB) + `tqdm` khỏi lõi. 168 → **207 test**. ⚠️ Toàn bộ `deploy/` **chưa từng được build hay chạy** — G1 vẫn đóng |
+| [20261215-1113-read-shallow-store-deep.md](sessions/20261215-1113-read-shallow-store-deep.md) | done | Trả lời "PostgreSQL có nặng không": ⛔ **không đổi engine** (lý do là kiến trúc, ⛔ không phải dung lượng; số user ⛔ không liên quan). Cài **đọc nông / lưu sâu**: `query_ohlcv(lookback=N)` bằng `row_number()`. **LIST partition `ohlcv` theo `interval`** ⇒ `ohlcv_1d`/`ohlcv_1w`, thêm cột `sessions`/`partial`, lệnh mới `ptkt resample-weekly`. Bỏ TimescaleDB khỏi đường mặc định (`postgres:17-alpine`), hạ tune, đặt pool tường minh (❗rút lại con số `max_connections=10` của chính mình). Production hạ **8 GB → 4 GB**. 207 → **224 test**. ⚠️ ⛔ Chưa một câu `PARTITION OF` nào chạm một server; G1 vẫn đóng |
+| [20261218-1018-nhanhoa-vps-cost-estimate.md](sessions/20261218-1018-nhanhoa-vps-cost-estimate.md) | done | Khảo giá VPS theo URL người dùng gửi, rồi viết **§10 "Chi phí thật"** vào `docs/server-sizing.md` (§1 trước đó mang tên "Mua gì" mà ⛔ không có con số đồng nào). ❗Phát hiện: Nhân Hòa có **hai** dòng VPS, dòng SSD đắt hơn **2,74 triệu đ/năm** mà **yếu hơn** ⇒ gói đúng là **NVMe Cloud VPS C** (321.000 đ/tháng). ⭐ Khoản **Claude API ngang tiền server**, và cache mặc định 5 phút ⛔ không trúng ở ~20 lượt/ngày. Tổng dự toán ⚠️ **~605.000 đ/tháng**. ⚠️ Lượt này chỉ là tài liệu: ⛔ không thuê, ⛔ không thanh toán, ⛔ không chạm code; G1 vẫn đóng |

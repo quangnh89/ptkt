@@ -10,7 +10,7 @@ Tài liệu này hướng dẫn **từ đầu**: dựng môi trường → dựn
 
 ## 0. Tóm tắt nhanh
 
-Nếu bạn đã có TimescaleDB và chỉ muốn chạy:
+Nếu bạn đã có PostgreSQL 17 và chỉ muốn chạy (⛔ không cần TimescaleDB):
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate      # Windows
@@ -24,6 +24,7 @@ ptkt migrate --apply             # chạy thật — BẮT BUỘC làm trước 
 ptkt db-status                   # còn bao nhiêu lịch sử trong DB
 ptkt ingest vn                   # nạp 2 phiên gần nhất
 ptkt backfill vn                 # nạp toàn bộ lịch sử CafeF (~1.270 phiên)
+ptkt resample-weekly vn          # dựng nến tuần 1W từ nến ngày đã lưu
 ```
 
 ❗Thứ tự ở trên là quan trọng, không phải tuỳ ý:
@@ -32,7 +33,9 @@ ptkt backfill vn                 # nạp toàn bộ lịch sử CafeF (~1.270 ph
 - **`migrate --apply` cũng tự chạy `init-db` trước**, nên nếu bạn chạy nó thì ⛔ không cần gọi `init-db` riêng. Lệnh `init-db` tồn tại để bạn **xem** trạng thái schema mà ⛔ chưa chạm vào migration nào.
 - `migrate --apply` phải xong **trước** `ingest`/`backfill`. Lý do ở [§3c](#3c-❗retention-policy-300-ngày).
 
-⛔ **Chưa có TimescaleDB?** Dùng Docker: `make image` → `make up` → `make init`. Xem [§3b](#3b-nếu-muốn-dựng-mới-bằng-docker). ⚠️ Đường Docker **chưa từng được chạy lần nào** ([§7](#7-cái-gì-đã-chạy-cái-gì-chưa)).
+- ⭐ **`resample-weekly` phải chạy lại sau mỗi `ingest`/`backfill`.** KT06 lọc trên khung tuần và vào lệnh trên khung ngày, nên cả hai phải tồn tại. ⛔ Cố ý **không** gắn tự động vào `ingest` — lý do ở [`docs/rollout-plan.md`](docs/rollout-plan.md) Phase 2.
+
+⛔ **Chưa có PostgreSQL?** Dùng Docker: `make image` → `make up` → `make init`. Xem [§3b](#3b-nếu-muốn-dựng-mới-bằng-docker). ⚠️ Đường Docker **chưa từng được chạy lần nào** ([§7](#7-cái-gì-đã-chạy-cái-gì-chưa)).
 
 ---
 
@@ -41,10 +44,10 @@ ptkt backfill vn                 # nạp toàn bộ lịch sử CafeF (~1.270 ph
 | Thứ | Phiên bản | Ghi chú |
 |---|---|---|
 | Python | **3.11** | 🔬 Đã kiểm trên 3.11.9. ⛔ Không dùng 3.14: các package dữ liệu chưa chắc có wheel. `pyproject.toml` giới hạn `>=3.11,<3.13` |
-| PostgreSQL + TimescaleDB | **2.24 / pg17** | Phiên bản project cũ của bạn đang chạy. Bảng `ohlcv` là hypertable |
+| PostgreSQL | **17** | ⭐ **TimescaleDB ⛔ không còn bắt buộc** (từ 2026-12-15): `ohlcv` dùng declarative **LIST partition** theo `interval`, ⛔ không phải hypertable. `deploy/` dùng `postgres:17-alpine`. Trỏ vào một DB cũ **có** TimescaleDB vẫn chạy — hàng rào retention được giữ lại |
 | Mạng ra ngoài | | Để tải zip từ `cafef1.mediacdn.vn`. ⛔ Không cần API key, ⛔ không cần đăng nhập |
 | Docker Compose | **v2** | Chỉ khi dùng `deploy/`. ⛔ **Không** dùng `docker-compose` v1 của distro: nó ⛔ không có `depends_on.condition` và `profiles`. Kiểm bằng `docker compose version` |
-| VPS (khi deploy) | 2 vCPU / 4–8 GB / 40–80 GB | Định cỡ đầy đủ: [`docs/server-sizing.md`](docs/server-sizing.md) |
+| VPS (khi deploy) | 2 vCPU / **4 GB** / 40–80 GB | ⭐ Hạ từ 8 GB xuống 4 GB ngày 2026-12-15. Định cỡ đầy đủ: [`docs/server-sizing.md`](docs/server-sizing.md) · ⚠️ giá thật và dự toán: [§10](docs/server-sizing.md#10-chi-phí-thật--dự-toán-tại-một-nhà-cung-cấp-cụ-thể) (~605.000 đ/tháng cả Claude API) |
 
 ⛔ **Không cần `vnstock`.** PyPI đã xoá hẳn package đó (🔬 đo 2026-12-07) và hệ này dùng CafeF thay thế. Nếu bạn thấy tài liệu cũ nào nhắc `vnstock`, nó đã lạc hậu.
 
@@ -99,9 +102,11 @@ Lệnh này in **tên** biến môi trường, ⛔ **không in giá trị**, nê
 
 ## 3. Database
 
-### 3a. Nếu bạn đã có TimescaleDB đang chạy
+### 3a. Nếu bạn đã có PostgreSQL đang chạy
 
-Chỉ cần trỏ `DATABASE_URL` vào đó. Nếu nó là DB của project cũ `materials/stock-screener`, hãy đọc kỹ [§3c](#3c-❗retention-policy-300-ngày) — có một thứ đang xoá dữ liệu của bạn.
+Chỉ cần trỏ `DATABASE_URL` vào đó. **PostgreSQL 17 thuần là đủ** — ⛔ không cần TimescaleDB. Nếu nó là DB của project cũ `materials/stock-screener`, hãy đọc kỹ [§3c](#3c-❗retention-policy-300-ngày) — có một thứ đang xoá dữ liệu của bạn.
+
+⚠️ **Một DB cũ đã có bảng `ohlcv` phẳng thì `ptkt init-db` sẽ dừng** chứ ⛔ không tự chuyển: PostgreSQL ⛔ không có `ALTER TABLE … PARTITION BY`. Đường xử lý: [`docs/deployment.md`](docs/deployment.md) §3.
 
 ### 3b. Nếu muốn dựng mới bằng Docker
 
@@ -118,8 +123,8 @@ DATABASE_URL=postgresql+psycopg://<POSTGRES_USER>:<POSTGRES_PASSWORD>@db:5432/<P
 
 ```bash
 make image     # build image ptkt, và tự kiểm 3 file migration .sql đã vào bản install
-make up        # TimescaleDB, đợi tới khi healthcheck xanh
-make init      # dựng schema
+make up        # PostgreSQL 17 thuần, đợi tới khi healthcheck xanh
+make init      # dựng schema + hai partition ohlcv_1d / ohlcv_1w
 ```
 
 ⭐ `make up` ⛔ **không** publish 5432 ra ngoài — database chỉ tới được từ trong network của compose. Cần kết nối từ máy khác (backfill FireAnt) thì đi SSH tunnel: [`docs/deployment.md`](docs/deployment.md) §3.
@@ -127,7 +132,7 @@ make init      # dựng schema
 Thứ tự đầy đủ kèm tiêu chí từng bước, và cách gỡ khi healthcheck ⛔ không xanh: [`docs/deployment.md`](docs/deployment.md) §2. Mua server nào và tune PostgreSQL thế nào: [`docs/server-sizing.md`](docs/server-sizing.md).
 
 <details>
-<summary>Nếu bạn đã có TimescaleDB riêng, ⛔ không qua Docker</summary>
+<summary>Nếu bạn đã có PostgreSQL riêng, ⛔ không qua Docker</summary>
 
 Trỏ `DATABASE_URL` vào nó rồi dựng schema trực tiếp:
 
@@ -138,15 +143,21 @@ ptkt init-db
 
 ```
 Schema
-┌────────────────────────┬──────────────────────┐
-│ tables present         │ 2: ohlcv, symbol_meta│
-│ ohlcv is a hypertable  │ yes                  │
-│ retention policies     │ none                 │
-└────────────────────────┴──────────────────────┘
+┌────────────────────────┬────────────────────────┐
+│ tables present         │ 2: ohlcv, symbol_meta  │
+│ ohlcv partitions       │ 2: ohlcv_1d, ohlcv_1w  │
+│ retention policies     │ none                   │
+└────────────────────────┴────────────────────────┘
 Schema is ready. Next: `ptkt migrate --apply`.
 ```
 
 Lệnh này an toàn khi chạy lại nhiều lần: nó ⛔ không `DROP`, ⛔ không ghi đè dòng nào, và ⛔ không gắn retention policy (còn tháo ra nếu gặp).
+
+⭐ **`ohlcv` được LIST partition theo `interval`**, nên nến ngày nằm vật lý ở `ohlcv_1d` và nến tuần ở `ohlcv_1w`, trong khi truy vấn vẫn viết trên một bảng `ohlcv` duy nhất.
+
+❗**⛔ Không có DEFAULT partition, cố ý.** Ghi một `interval` ngoài `'1D'`/`'1W'` sẽ **fail ồn ào** với `no partition of relation "ohlcv" found for row`. Đó là điều mong muốn: một lỗi chính tả (`'1d'` viết thường) phải nổ, ⛔ không được âm thầm tạo ra một lớp nến thứ ba.
+
+❗Nếu `init-db` gặp một bảng `ohlcv` **phẳng** có sẵn, nó **dừng kèm hướng dẫn** chứ ⛔ không để lại một DB nửa vời — PostgreSQL ⛔ không có `ALTER TABLE … PARTITION BY`. Đường xử lý ở [`docs/deployment.md`](docs/deployment.md) §3.
 
 ### 3c. ❗Retention policy 300 ngày
 
@@ -167,12 +178,12 @@ ptkt migrate --apply         # chạy thật
 
 | Bước | Việc | Vì sao theo thứ tự này |
 |---|---|---|
-| `init_db()` (tự chạy) | Tạo `ohlcv` (hypertable), `symbol_meta`, bật compression sau 365 ngày | ⭐ Thứ **duy nhất** tạo được `ohlcv`. Ba file dưới ⛔ không tạo nó |
-| `001_drop_retention.sql` | `remove_retention_policy` cho `ohlcv` + `signal` | ⭐ **Phải chạy trước hai file kia.** Chưa bỏ nó thì backfill là ghi vào một cái bảng tự xoá |
-| `002_add_market_interval.sql` | Thêm cột `market`, `interval`; đổi PK thành `(market, symbol, interval, ts)` | Khoá cũ `(symbol, ts)` không giữ được đồng thời nến ngày và nến tuần — mà KT06 bắt buộc có khung tuần |
+| `init_db()` (tự chạy) | Tạo `ohlcv` (partitioned) + `ohlcv_1d`/`ohlcv_1w`, `symbol_meta` | ⭐ Thứ **duy nhất** tạo được `ohlcv`. Ba file dưới ⛔ không tạo nó |
+| `001_drop_retention.sql` | ⭐ **LEGACY-ONLY** — `remove_retention_policy` cho `ohlcv` + `signal` | ⭐ **Phải chạy trước hai file kia.** Trên DB sạch là no-op; chỉ có việc làm khi trỏ vào DB của project cũ |
+| `002_add_market_interval.sql` | ⭐ **LEGACY-ONLY** — thêm cột `market`, `interval`; đổi PK thành `(market, symbol, interval, ts)` | Trên DB sạch là no-op: `init_db` đã tạo đúng PK ngay từ đầu. Chỉ cần cho DB cũ, nơi khoá `(symbol, ts)` ⛔ không giữ được đồng thời nến ngày và nến tuần |
 | `003_new_tables.sql` | 9 bảng mới (`symbol_meta`, `qmv_bar`, `signal`, `recommendation`, `pushed_signal`, `bot_user`, `llm_call`, `run_log`, `orderflow_bar`) | Dựng trên schema đã đổi xong |
 
-⭐ **`001` và `002` là migration cho DB của project cũ.** Trên một DB mới chúng ⛔ không có việc gì làm, và "không có việc gì làm" ⛔ không được là lỗi — nên cả hai được bọc bởi một kiểm tra `to_regclass` và trở thành no-op. ❗Trước khi có hàng rào đó, `001` **lỗi ngay câu lệnh đầu tiên** trên mọi bản cài mới (`remove_retention_policy` nhận một `REGCLASS`, nên gọi tên một bảng không tồn tại là lỗi `42P01` bất kể `if_exists`), và `apply_migrations` dừng lại trước cả `002` và `003`.
+⭐ **`001` và `002` là migration cho DB của project cũ**, và từ 2026-12-15 chúng được đánh dấu **LEGACY-ONLY** ngay trong header của chính hai file đó. Trên một DB mới chúng ⛔ không có việc gì làm, và "không có việc gì làm" ⛔ không được là lỗi — nên cả hai được bọc bởi một kiểm tra `to_regclass` và trở thành no-op. ⛔ **Không xoá chúng**: chúng rẻ, đã có test, và là đường duy nhất gỡ retention policy 300 ngày nếu ai đó trỏ `DATABASE_URL` vào DB cũ. ❗Trước khi có hàng rào đó, `001` **lỗi ngay câu lệnh đầu tiên** trên mọi bản cài mới (`remove_retention_policy` nhận một `REGCLASS`, nên gọi tên một bảng không tồn tại là lỗi `42P01` bất kể `if_exists`), và `apply_migrations` dừng lại trước cả `002` và `003`.
 
 ⚠️ Nếu DB cũ của bạn **có chunk đã nén** thì `002` sẽ **dừng với một thông điệp hướng dẫn** chứ ⛔ không đổi PK: TimescaleDB ⛔ không cho thay khoá chính khi còn chunk nén. Giải nén trước rồi chạy lại:
 
@@ -319,6 +330,7 @@ ptkt ingest vn --source fireant
 | `ptkt db-status` | ✅ chạy |
 | `ptkt ingest vn` | ✅ chạy (nguồn `cafef`) |
 | `ptkt backfill vn` | ✅ chạy |
+| `ptkt resample-weekly vn` | ⭐ **có thật** (2026-12-15), nhưng ⚠️ **chưa chạy lần nào** — cần DB |
 | `ptkt ingest vn --source fireant` | ⛔ exit 2 |
 | `ptkt ingest crypto` | ⛔ exit 2 — Phase 10 |
 | `ptkt scan` | ⛔ exit 2 — Phase 2 (engine KT06) |
@@ -332,9 +344,11 @@ ptkt ingest vn --source fireant
 
 ### ❗Điều chưa được xác minh
 
-Phải nói thẳng: **toàn bộ đường ghi vào database chưa từng chạy thật một lần nào.** 🔬 **MEASURED** 2026-12-10: `.env` **tồn tại nhưng rỗng** (0 dòng ⇒ ⛔ không có `DATABASE_URL`), và `docker` ⛔ không có trên máy phát triển. Nên `init_db`, các hàm upsert, và **cả ba file migration** chưa chạm một server PostgreSQL/TimescaleDB nào.
+Phải nói thẳng: **toàn bộ đường ghi vào database chưa từng chạy thật một lần nào.** 🔬 **MEASURED** 2026-12-10, kiểm lại **2026-12-15** ⛔ **không đổi**: `.env` **tồn tại nhưng rỗng** (0 dòng ⇒ ⛔ không có `DATABASE_URL`), và `docker` ⛔ không có trên máy phát triển (`make` cũng ⛔ không có). Nên `init_db`, các hàm upsert, `resample-weekly` và **cả ba file migration** chưa chạm một server PostgreSQL nào.
 
-Thay vào đó mọi câu lệnh SQL do SQLAlchemy sinh đã được **compile** bằng dialect `postgresql` — bắt được tên cột sai, `ON CONFLICT` sai cú pháp, construct dialect không nhận. ⛔ **Không** bắt được: cú pháp PL/pgSQL của các khối `DO $$` trong `001`/`002`, tương tác với chunk đã nén, `remove_retention_policy` có tồn tại ở TimescaleDB 2.24 hay không.
+Thay vào đó mọi câu lệnh SQL do SQLAlchemy sinh đã được **compile** bằng dialect `postgresql` — bắt được tên cột sai, `ON CONFLICT` sai cú pháp, construct dialect không nhận. ⛔ **Không** bắt được: cú pháp PL/pgSQL của các khối `DO $$` trong `001`/`002`, và ⭐ **`CREATE TABLE … PARTITION OF` có chạy đúng không** — ⛔ chưa một câu nào trong số đó chạm một server.
+
+⚠️ Hai điều **chưa kiểm** mà cả quyết định schema 2026-12-15 dựa lên: (1) window function của `lookback` có dùng được index PK để quét lùi hay phải `Seq Scan`; (2) `create_hypertable` có thật sự từ chối một bảng đã declarative-partitioned hay ⛔ không. Lệnh đo cả hai: [`docs/server-sizing.md`](docs/server-sizing.md) §8.
 
 ❗**Và điều này đã che một lỗ hổng thật.** Vì đường ghi DB chưa chạy thật, ⛔ không ai phát hiện ra trong hai session đầu rằng ⛔ **không có cách nào dựng được một DB mới**: `init_db` ⛔ không có lệnh nào gọi tới. Quy trình mà mục [§0](#0-tóm-tắt-nhanh) này hướng dẫn **không chạy được** cho tới khi `ptkt init-db` được thêm vào (2026-12-10). ⇒ Bài học áp dụng cho cả phần còn lại của bảng này: "đã có test" ⛔ không giống "đã chạy".
 
@@ -342,7 +356,7 @@ Thay vào đó mọi câu lệnh SQL do SQLAlchemy sinh đã được **compile*
 
 ### ❗Và toàn bộ `deploy/` cũng chưa từng chạy
 
-🔬 **MEASURED** 2026-12-10: `command -v docker` → **rỗng**. ⇒ `deploy/Dockerfile` **chưa từng được build**, `deploy/docker-compose.yml` **chưa từng được `up`**, `.dockerignore` **chưa từng được Docker đọc**, systemd unit **chưa từng được install**, `deploy/backup.sh` **chưa từng chạy**. Mọi con số về RAM/đĩa của PostgreSQL trong [`docs/server-sizing.md`](docs/server-sizing.md) là **tính toán**, ⛔ không phải đo.
+🔬 **MEASURED** 2026-12-10 và **2026-12-15**: `command -v docker` → **rỗng**, `command -v make` → **rỗng**. ⇒ `deploy/Dockerfile` **chưa từng được build**, `deploy/docker-compose.yml` **chưa từng được `up`**, `postgres:17-alpine` **chưa từng được pull**, `.dockerignore` **chưa từng được Docker đọc**, systemd unit **chưa từng được install**, `deploy/backup.sh` **chưa từng chạy**, và ⛔ **không một `make` target nào từng chạy**. Mọi con số về RAM/đĩa của PostgreSQL trong [`docs/server-sizing.md`](docs/server-sizing.md) là **tính toán**, ⛔ không phải đo.
 
 Cái **đã** kiểm được, và chỉ có thế:
 
@@ -352,8 +366,10 @@ Cái **đã** kiểm được, và chỉ có thế:
 | `deploy/docker-compose.yml` parse được và thoả một bộ bất biến | `tests/test_deploy.py`, parse bằng PyYAML ⛔ không grep chuỗi |
 | Dockerfile: `python:3.11-slim`, non-root, `ENTRYPOINT ["ptkt"]`, ⛔ không `COPY .env` | `tests/test_deploy.py` |
 | `.dockerignore` loại `.env`, `materials/`, `.venv/`, `.git/`, `*.7z` | `tests/test_deploy.py` |
+| ⭐ `max_connections` của server **lớn hơn** trần pool đọc từ `ptkt/data/db.py` | `tests/test_deploy.py::test_the_server_allows_more_connections_than_the_pools_can_open` — ghim cả hai nửa của một con số từng sai |
+| `command:` của `db` ⛔ không còn tham số `timescaledb.*` | `tests/test_deploy.py::test_no_timescale_parameters_are_passed_to_postgres` — một tham số lạ làm PostgreSQL thuần **từ chối khởi động** |
 
-⇒ Lượt 2026-12-10 chuyển cổng **G1** từ *"chưa có artifact để thử"* sang *"có artifact, chờ một máy có Docker"*. ⛔ **Nó không mở cổng.**
+⇒ Lượt 2026-12-10 chuyển cổng **G1** từ *"chưa có artifact để thử"* sang *"có artifact, chờ một máy có Docker"*. ⛔ **Nó không mở cổng**, và lượt 2026-12-15 cũng ⛔ không.
 
 Danh sách đầy đủ các điểm chưa xác minh: session log mới nhất trong `memory/sessions/`, mục **Chưa xác minh / chưa làm**. Lộ trình mở từng điểm đó: [`docs/rollout-plan.md`](docs/rollout-plan.md), cổng **G1**. Thứ tự lệnh để mở: [`docs/deployment.md`](docs/deployment.md) §2.
 
@@ -414,21 +430,21 @@ ptkt/
   config.py                    # đọc .env; ⛔ key bắt buộc KHÔNG có mặc định
   cli.py                       # mọi lệnh
   data/
-    db.py                      # schema, upsert, migration runner, vá giá 0
+    db.py                      # schema + partition, pool, upsert, migration runner
     ingest.py                  # orchestration: lặp theo ngày, resume, đếm kết quả
     resample.py                # D -> W (nhãn = phiên cuối của tuần)
-    migrations/                # 001 bỏ retention -> 002 đổi PK -> 003 bảng mới
+    migrations/                # 001 + 002 LEGACY-ONLY -> 003 bảng mới
     sources/
       vn_cafef.py              # ⭐ nguồn chính
       _common.py               # quy ước timestamp, enumerate ngày
-tests/                         # 207 test, ⛔ không cần DB và ⛔ không cần Docker
+tests/                         # 🔬 224 test, ⛔ không cần DB và ⛔ không cần Docker
 deploy/                        # ⚠️ chưa từng được build hay chạy
   Dockerfile                   # multi-stage, python:3.11-slim, non-root
-  docker-compose.yml           # db + ptkt; bot/scheduler nằm sau profiles
+  docker-compose.yml           # postgres:17-alpine + ptkt; bot/scheduler sau profiles
   docker-compose.override.yml.example   # mở 5432 ra 127.0.0.1 cho SSH tunnel
   backup.sh                    # pg_dump -Fc, giữ 7 bản
   systemd/                     # ptkt.service + ptkt-backup.{service,timer}
-Makefile                       # make image / up / init / migrate / status / ingest
+Makefile                       # make image / up / init / migrate / status / ingest / weekly
 .dockerignore                  # ⭐ loại .env và materials/ khỏi build context
 docs/
   methodology-mapping.md       # ⭐ hợp đồng giữa code và giáo trình
@@ -460,6 +476,9 @@ Ba file nên đọc trước khi sửa bất cứ thứ gì:
 | `probe-source`/`ingest` trả `error ... Connection ... timed out` | ⚠️ Host CafeF tạm thời không tới được. 🔬 Gặp thật 2026-12-09: sau ~31 request liên tiếp thì cả `ptkt` **và** `curl` đều timeout (`http_code 000`), dù cùng URL đó trước đó trả 200 nhiều lần. ⚠️ **UNVERIFIED** là rate-limit hay chỉ là sự cố mạng. ⇒ Nghỉ vài phút rồi thử lại; nếu backfill hay bị thế, **tăng `CAFEF_REQUEST_DELAY_SEC`** lên 2–3 giây. Lưu ý đây là lỗi **thật** (exit 1), ⛔ không bị ghi nhầm thành "không có phiên" |
 | `ingest` cảnh báo `PRICE_UNIT=VND but the median close is 7.20` | `PRICE_UNIT` đặt sai. CafeF trả nghìn đồng ⇒ phải là `KVND`. Nếu không sửa, mọi ngưỡng thanh khoản và mọi khối lượng mua sẽ lệch 1000 lần |
 | `Row count changed: N -> M` sau `migrate --apply` | ❗Nghiêm trọng. ⛔ Không migration nào được thêm hay xoá một nến giá. Dừng và điều tra |
+| `no partition of relation "ohlcv" found for row` | ⭐ **Hành vi mong muốn**, ⛔ không phải lỗi cần vá: có code đang ghi một `interval` ngoài `'1D'`/`'1W'`. Sửa **code ghi**, ⛔ **đừng** thêm DEFAULT partition. [`docs/deployment.md`](docs/deployment.md) §3 |
+| `ohlcv exists but is not partitioned` từ `ptkt init-db` | Có một bảng `ohlcv` phẳng từ bản cũ. ⭐ `init_db` cố ý **dừng** thay vì để lại DB nửa vời. Đường xử lý: [`docs/deployment.md`](docs/deployment.md) §3 |
+| `FATAL: sorry, too many clients already` | Quá nhiều tiến trình `ptkt` cùng sống. 🔬 Mỗi tiến trình mở tối đa 5 kết nối (`POOL_SIZE=2` + `POOL_MAX_OVERFLOW=3`), server cho 25. ⛔ **Đừng** vá bằng cách nâng `max_connections`. [`docs/server-sizing.md`](docs/server-sizing.md) §5.1 |
 | Tiếng Việt ra dấu hỏi trên console Windows | `ptkt/cli.py` đã gọi `_force_utf8_output()` khi import. Nếu vẫn lỗi, thử `chcp 65001` |
 | `ruff check .` báo hàng trăm lỗi | Bạn đang lint cả `materials/`. `pyproject.toml` đã `extend-exclude`; dùng `ruff check .` từ thư mục gốc repo |
 
@@ -471,5 +490,5 @@ Ba file nên đọc trước khi sửa bất cứ thứ gì:
 
 1. ❗**Xoá `login_api.txt` + `.env.debug.7z`, đổi mật khẩu QMV** ([§8](#❗việc-cần-bạn-làm-về-bảo-mật)).
 2. ❗**Quyết định phạm vi backtest** sau khi biết CafeF chỉ cho ~5 năm ([§5](#❗cafef-chỉ-lùi-tới-2022-01-13)): nhận 5 năm và ghi rõ giới hạn, hay lấy lịch sử sâu từ FireAnt?
-3. ⭐ **Mở cổng G1** trên một máy có Docker: `make image` → `make up` → `make smoke` → `make init` → `make migrate-apply` → `make status` → `make ingest`. Thứ tự đầy đủ kèm tiêu chí từng bước ở [`docs/deployment.md`](docs/deployment.md) §2; định cỡ VPS ở [`docs/server-sizing.md`](docs/server-sizing.md). Đây là lần đầu **cả** tầng ghi DB **và** toàn bộ `deploy/` được kiểm chứng thật.
+3. ⭐ **Mở cổng G1** trên một máy có Docker: `make image` → `make up` → `make smoke` → `make init` → kiểm partition → `make migrate-apply` → `make status` → `make ingest` → `make weekly`. Thứ tự đầy đủ kèm tiêu chí từng bước ở [`docs/deployment.md`](docs/deployment.md) §2; định cỡ VPS ở [`docs/server-sizing.md`](docs/server-sizing.md). Đây là lần đầu **cả** tầng ghi DB **và** toàn bộ `deploy/` được kiểm chứng thật. ⭐ Trong lượt đó hãy chạy luôn `EXPLAIN (ANALYZE, BUFFERS)` cho window function của `lookback` ([`docs/server-sizing.md`](docs/server-sizing.md) §8) — nó là tiền đề chưa kiểm của quyết định "đọc nông / lưu sâu".
 4. **Phase 2 — engine KT06**: tự cài Ichimoku + ATR kèm **test bất biến no-look-ahead** (**cổng G2**), rồi đối chiếu đầu ra với project cũ trên cùng một ngày. Lý do phải tự viết thay vì port: `materials/stock-screener/app/src/ichimoku.py` so `chikou_span` với `close` **cùng dòng**, và nếu `pandas_ta` trả `ICS_26 = close.shift(-26)` thì mọi tín hiệu ở đó đang nhìn giá 26 phiên **trong tương lai**. Chi tiết: `memory/MEMORY.md`, section "bốn lỗi ⛔ không được port theo".

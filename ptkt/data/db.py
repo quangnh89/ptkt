@@ -42,9 +42,11 @@ from sqlalchemy import (
     MetaData,
     Numeric,
     PrimaryKeyConstraint,
+    SmallInteger,
     Table,
     Text,
     create_engine,
+    func,
     select,
     text,
 )
@@ -58,6 +60,19 @@ from ptkt.data.sources._common import HCM
 log = logging.getLogger(__name__)
 
 OHLCV_COLUMNS = ("market", "symbol", "interval", "ts", "open", "high", "low", "close", "volume")
+
+# Columns a resampled bar carries that a daily bar does not. They are deliberately
+# NOT in OHLCV_COLUMNS: the ingest path produces nine columns and must keep working
+# untouched, so these travel only when the frame actually has them. See
+# upsert_ohlcv, which puts whichever are present into both VALUES and DO UPDATE SET.
+OHLCV_RESAMPLE_COLUMNS = ("sessions", "partial")
+
+# The interval of every bar this schema stores, and therefore the partition list.
+# ⛔ Deliberately no '1M': measured 2026-12-09, CafeF reaches back only to
+# 2022-01-13, which is roughly 60 monthly bars per symbol -- fewer than the 52
+# periods senkou B alone needs, so a monthly Ichimoku cannot be formed from this
+# source at all. Adding the partition would invite writing data that cannot be used.
+STORED_INTERVALS: tuple[str, ...] = ("1D", "1W")
 
 metadata = MetaData()
 
@@ -76,7 +91,30 @@ ohlcv_table = Table(
     Column("low", Numeric, nullable=False),
     Column("close", Numeric, nullable=False),
     Column("volume", Numeric, nullable=False),
+    # How many daily bars went into this bar. NULL for a 1D bar, where the question
+    # has no meaning. A 1W bar on a week with a public holiday has four, not five,
+    # and a reader has to be able to tell that from a week that is still filling.
+    Column("sessions", SmallInteger, nullable=True),
+    # Whether more sessions of this period may still arrive. NULL for 1D.
+    Column("partial", Boolean, nullable=True),
     PrimaryKeyConstraint("market", "symbol", "interval", "ts", name="pk_ohlcv"),
+    # ⭐ One logical table, one physical table per timeframe (ohlcv_1d, ohlcv_1w).
+    #
+    # The partitions are created in init_db. Declarative partitioning rather than
+    # separate tables keeps query_ohlcv, upsert_ohlcv, the migrations and the tests
+    # as single code paths instead of one per timeframe, while still giving each
+    # timeframe its own storage, its own indexes and its own vacuum.
+    #
+    # ❗PostgreSQL requires the partition key to be part of every unique constraint,
+    # which is why this works at all: `interval` was already in pk_ohlcv, added
+    # because the earlier project's (symbol, ts) key could not hold a 1D and a 1W
+    # bar for the same day. That decision paid for this one.
+    #
+    # ⚠️ This also rules out a TimescaleDB hypertable on the same table: a hypertable
+    # is itself a time partitioning, and create_hypertable does not accept an
+    # already-partitioned table. Choosing this is choosing plain PostgreSQL --
+    # see init_db and docs/server-sizing.md.
+    postgresql_partition_by="LIST (interval)",
 )
 
 symbol_meta_table = Table(
@@ -100,10 +138,40 @@ symbol_meta_table = Table(
 )
 
 
+# The connection ceiling one process may reach: POOL_SIZE + POOL_MAX_OVERFLOW.
+#
+# ❗These numbers exist because SQLAlchemy's defaults do not fit this deployment.
+# QueuePool defaults to pool_size=5 with max_overflow=10, which is 15 connections
+# *per process*. The production shape is three processes -- bot, scheduler and the
+# occasional CLI command (deploy/docker-compose.yml) -- so the default ceiling is 45
+# against a server configured for 25, and the failure mode is
+# `FATAL: sorry, too many clients already` under load rather than at startup.
+#
+# Each process here does one thing at a time: a scan, an ingest, a bot update. Five
+# is already generous. 3 x 5 = 15 leaves real headroom under max_connections=25.
+# tests/test_deploy.py pins that inequality against the compose file, because these
+# two numbers live in different files and drift silently otherwise.
+POOL_SIZE = 2
+POOL_MAX_OVERFLOW = 3
+
+
 def get_engine(db_url: str) -> Engine:
     if not db_url:
         raise RuntimeError("No DATABASE_URL. Pass --db-url or set DATABASE_URL in .env.")
-    return create_engine(db_url, future=True)
+    return create_engine(
+        db_url,
+        future=True,
+        pool_size=POOL_SIZE,
+        max_overflow=POOL_MAX_OVERFLOW,
+        # ⭐ The bot runs for weeks. A connection that sat idle overnight has often
+        # been dropped at the far end -- by the server, by a NAT table, by a
+        # container restart -- and without pre_ping the first query of the morning
+        # fails on a dead socket instead of reconnecting. The cost is one trivial
+        # round trip per checkout.
+        pool_pre_ping=True,
+        # Recycle hourly so no socket is held open indefinitely.
+        pool_recycle=3600,
+    )
 
 
 def migration_sql(name: str) -> str:
@@ -211,12 +279,58 @@ class InitReport:
     """
 
     tables: list[str] = field(default_factory=list)
-    ohlcv_is_hypertable: bool = False
+    partitions: list[str] = field(default_factory=list)
     retention: list[str] = field(default_factory=list)
 
 
+class UnpartitionedOhlcv(RuntimeError):
+    """Raised when ``ohlcv`` exists but is not partitioned by interval."""
+
+
+def partition_name(interval: str) -> str:
+    """The physical table that holds one timeframe: ``1D`` -> ``ohlcv_1d``."""
+    return f"ohlcv_{interval.lower()}"
+
+
+def partition_statements() -> list[str]:
+    """DDL creating one physical table per timeframe in :data:`STORED_INTERVALS`.
+
+    Separate from :func:`init_db` so the SQL can be read and asserted on without a
+    server, the same reason :func:`migration_sql` exists.
+
+    ``IF NOT EXISTS`` so re-running ``ptkt init-db`` is a no-op.
+
+    ⛔ No DEFAULT partition, on purpose. Without one, a row whose interval is not in
+    :data:`STORED_INTERVALS` -- ``'1d'`` in the wrong case, say, or a typo in a future
+    resampler -- fails its insert with ``no partition of relation "ohlcv" found for
+    row``. That is a loud failure, which is what is wanted here: a DEFAULT partition
+    would quietly accept a class of bar that nothing else in the system can read.
+    """
+    return [
+        f"CREATE TABLE IF NOT EXISTS {partition_name(interval)} "
+        f"PARTITION OF ohlcv FOR VALUES IN ('{interval}');"
+        for interval in STORED_INTERVALS
+    ]
+
+
+def _ohlcv_partition_state(conn) -> tuple[bool, bool]:
+    """``(exists, partitioned)`` for the ``ohlcv`` relation."""
+    exists = conn.execute(text("SELECT to_regclass('public.ohlcv')")).scalar() is not None
+    if not exists:
+        return False, False
+    partitioned = bool(
+        conn.execute(
+            text(
+                "SELECT count(*) FROM pg_partitioned_table "
+                "WHERE partrelid = 'public.ohlcv'::regclass"
+            )
+        ).scalar_one()
+    )
+    return True, partitioned
+
+
 def init_db(engine: Engine) -> InitReport:
-    """Create the tables and the hypertable, and remove any retention policy.
+    """Create the tables and the per-interval partitions of ``ohlcv``.
 
     Safe to run repeatedly. It does not drop or rewrite data.
 
@@ -225,36 +339,48 @@ def init_db(engine: Engine) -> InitReport:
     the nine supporting tables but not ``ohlcv`` itself. So a new database is set up
     here and nowhere else, which is why ``ptkt init-db`` exists and why
     ``ptkt migrate --apply`` calls this first.
+
+    **Plain PostgreSQL, no TimescaleDB.** An earlier revision created a hypertable
+    and a compression policy here, unconditionally -- five Timescale statements that
+    made ``init-db`` unable to run on a stock PostgreSQL server even though every
+    other code path already tolerated the extension being absent. Partitioning by
+    interval replaces the hypertable, and at this data volume it loses nothing worth
+    having: measured 2026-12-10, the whole market over five years is 1,617,980 rows,
+    roughly 300 MB, growing about 318,500 rows a year. Hypertable chunking earns its
+    keep around a hundred million rows, and columnar compression earns its keep when
+    disk is scarce; neither is true here, while both added a failure mode (migration
+    002 refuses to run against compressed chunks) and an unanswered question
+    (re-ingesting a corrected history into a compressed chunk).
+
+    A retention policy is still removed if the extension happens to be installed,
+    because someone may point this at the earlier project's database, where a
+    300-day policy deletes history faster than a backfill can write it.
     """
     with engine.begin() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb;"))
+        exists, partitioned = _ohlcv_partition_state(conn)
+        if exists and not partitioned:
+            # ⭐ Refuse rather than leave a half-converted database. PostgreSQL has
+            # no ALTER TABLE ... PARTITION BY, so an existing flat ohlcv cannot be
+            # converted in place; pretending otherwise would silently keep writing
+            # 1D and 1W bars into one unpartitioned heap.
+            raise UnpartitionedOhlcv(
+                "The table 'ohlcv' exists but is not partitioned by interval, and "
+                "PostgreSQL cannot partition a table in place. Either point "
+                "DATABASE_URL at a fresh database, or dump the bars, drop the table "
+                "and reload them after running init-db:\n"
+                "  pg_dump -t ohlcv ... > bars.sql   # keep this\n"
+                "  psql -c 'DROP TABLE ohlcv'\n"
+                "  ptkt init-db                      # recreates it partitioned\n"
+                "  # then reload the rows with ptkt ingest/backfill, or by COPY"
+            )
+
         metadata.create_all(conn)
-        conn.execute(
-            text(
-                "SELECT create_hypertable('ohlcv', by_range('ts'), "
-                "if_not_exists => TRUE, migrate_data => TRUE);"
-            )
-        )
-        # Compression is kept, but only well after a bar is final. The old schema
-        # compressed after one day, which makes re-ingesting a corrected history
-        # (a split adjustment, say) fight the storage layer.
-        conn.execute(
-            text(
-                "ALTER TABLE ohlcv SET ("
-                "  timescaledb.compress,"
-                "  timescaledb.compress_segmentby = 'market, symbol, interval',"
-                "  timescaledb.compress_orderby = 'ts DESC'"
-                ");"
-            )
-        )
-        conn.execute(
-            text(
-                "SELECT add_compression_policy('ohlcv', compress_after => INTERVAL '365 days', "
-                "if_not_exists => TRUE);"
-            )
-        )
-        # Belt and braces: never leave a retention policy on this table.
-        conn.execute(text("SELECT remove_retention_policy('ohlcv', if_exists => TRUE);"))
+
+        for statement in partition_statements():
+            conn.execute(text(statement))
+
+        if has_timescaledb_conn(conn):
+            conn.execute(text("SELECT remove_retention_policy('ohlcv', if_exists => TRUE);"))
 
     report = InitReport()
     with engine.connect() as conn:
@@ -267,15 +393,18 @@ def init_db(engine: Engine) -> InitReport:
                 )
             ).fetchall()
         )
-        report.ohlcv_is_hypertable = bool(
-            conn.execute(
+        report.partitions = sorted(
+            row[0]
+            for row in conn.execute(
                 text(
-                    "SELECT count(*) FROM timescaledb_information.hypertables "
-                    "WHERE hypertable_name = 'ohlcv'"
+                    "SELECT c.relname FROM pg_inherits i "
+                    "JOIN pg_class c ON c.oid = i.inhrelid "
+                    "WHERE i.inhparent = 'public.ohlcv'::regclass "
+                    "ORDER BY c.relname"
                 )
-            ).scalar_one()
+            ).fetchall()
         )
-    report.retention = retention_policies(engine)
+    report.retention = retention_policies(engine) if has_timescaledb(engine) else []
     return report
 
 
@@ -297,6 +426,22 @@ def history_span(engine: Engine, market: str = "vn", interval: str = "1D") -> pd
     return pd.DataFrame(rows, columns=["symbol", "first_ts", "last_ts", "bars"])
 
 
+def has_timescaledb_conn(conn) -> bool:
+    """:func:`has_timescaledb` for code that is already inside a transaction.
+
+    ``init_db`` does all of its work in one ``engine.begin()`` block and cannot open a
+    second connection to ask this, so the query lives here and both entry points share
+    it. ⛔ Do not replace the call in ``init_db`` with a ``try``/``except`` around the
+    Timescale statement: in PostgreSQL an error poisons the whole transaction, so the
+    next statement would fail even though the exception was caught.
+    """
+    return bool(
+        conn.execute(
+            text("SELECT count(*) FROM pg_extension WHERE extname = 'timescaledb'")
+        ).scalar_one()
+    )
+
+
 def has_timescaledb(engine: Engine) -> bool:
     """Whether the timescaledb extension is installed on this database.
 
@@ -305,13 +450,13 @@ def has_timescaledb(engine: Engine) -> bool:
     and the same clause then swallowed a real failure, so the guard that refuses to
     backfill into a table with a retention policy passed quietly whenever the check
     itself broke.
+
+    ⭐ Still needed even though this project no longer uses TimescaleDB for its own
+    schema: ``DATABASE_URL`` may point at the earlier project's database, where a
+    300-day retention policy deletes history faster than a backfill writes it.
     """
     with engine.connect() as conn:
-        return bool(
-            conn.execute(
-                text("SELECT count(*) FROM pg_extension WHERE extname = 'timescaledb'")
-            ).scalar_one()
-        )
+        return has_timescaledb_conn(conn)
 
 
 def retention_policies(engine: Engine) -> list[str]:
@@ -339,12 +484,20 @@ def _records(df: pd.DataFrame) -> list[dict[str, Any]]:
     missing = [column for column in OHLCV_COLUMNS if column not in df.columns]
     if missing:
         raise ValueError(f"OHLCV frame is missing column(s): {', '.join(missing)}")
-    frame = df.loc[:, list(OHLCV_COLUMNS)].copy()
+    # The nine core columns always, plus whichever resample columns the frame carries.
+    extra = [column for column in OHLCV_RESAMPLE_COLUMNS if column in df.columns]
+    frame = df.loc[:, [*OHLCV_COLUMNS, *extra]].copy()
     for column in ("open", "high", "low", "close", "volume"):
         frame[column] = frame[column].astype(float)
     records = frame.to_dict("records")
     for record in records:
         record["ts"] = pd.Timestamp(record["ts"]).to_pydatetime()
+        # pandas hands back numpy scalars here. psycopg has no adapter for numpy
+        # bool_ or int64, so they are cast to the Python types the driver knows.
+        if "sessions" in record and record["sessions"] is not None:
+            record["sessions"] = int(record["sessions"])
+        if "partial" in record and record["partial"] is not None:
+            record["partial"] = bool(record["partial"])
     return records
 
 
@@ -357,20 +510,34 @@ def upsert_ohlcv(engine: Engine, df: pd.DataFrame, *, chunk_size: int = 5_000) -
     if df.empty:
         return 0
     records = _records(df)
+
+    # ❗`sessions` and `partial` have to be updated on conflict, not just inserted.
+    #
+    # A resampled week is rewritten every time it is rebuilt: on Wednesday it is
+    # partial with three sessions, on Friday it is final with five. If DO UPDATE SET
+    # leaves these two columns alone, the row keeps whatever it was first written
+    # with, so a finished week stays `partial = true` for ever -- which is exactly
+    # the bug fixed in resample.py on 2026-12-10, re-entering through the write path
+    # instead of the flag calculation. Pinned by tests/test_db.py.
+    extra = [column for column in OHLCV_RESAMPLE_COLUMNS if column in df.columns]
+
     written = 0
     with engine.begin() as conn:
         for start in range(0, len(records), chunk_size):
             batch = records[start : start + chunk_size]
             stmt = pg_insert(ohlcv_table).values(batch)
+            updates = {
+                "open": stmt.excluded.open,
+                "high": stmt.excluded.high,
+                "low": stmt.excluded.low,
+                "close": stmt.excluded.close,
+                "volume": stmt.excluded.volume,
+            }
+            for column in extra:
+                updates[column] = stmt.excluded[column]
             stmt = stmt.on_conflict_do_update(
                 index_elements=["market", "symbol", "interval", "ts"],
-                set_={
-                    "open": stmt.excluded.open,
-                    "high": stmt.excluded.high,
-                    "low": stmt.excluded.low,
-                    "close": stmt.excluded.close,
-                    "volume": stmt.excluded.volume,
-                },
+                set_=updates,
             )
             conn.execute(stmt)
             written += len(batch)
@@ -443,6 +610,7 @@ def query_ohlcv(
     start: date | datetime | None = None,
     end: date | datetime | None = None,
     tz_name: str = HCM,
+    lookback: int | None = None,
 ) -> pd.DataFrame:
     """Read bars back, repairing sessions that did not trade.
 
@@ -453,6 +621,20 @@ def query_ohlcv(
 
     ``start`` and ``end`` are market-calendar bounds, inclusive, and are interpreted
     in ``tz_name`` rather than in the server's zone; see :func:`market_boundary`.
+
+    ``lookback`` keeps only the most recent N bars **of each symbol**. ⭐ This is the
+    "read shallow, store deep" split, and it is the single biggest lever on this
+    program's memory. Measured 2026-12-10: the whole market over five years is
+    1,617,980 rows and a 169.7 MB frame, which peaks the process at 482.5 MB. The
+    same query with ``lookback=250`` is 318,500 rows and about 33 MB. A screener
+    needs no more than that -- Ichimoku's longest chain is senkou B's 52 periods
+    plotted 26 back, so 78 bars form a complete cloud -- while a backtest needs all
+    of it, so the limit belongs here at the call site rather than in storage.
+
+    ❗It is a count of **bars**, resolved in SQL, not a date arithmetic. "250 sessions
+    ago" is not "250 days ago" on a market with Tet and a dozen other closures, and
+    subtracting days would quietly return short frames for exactly the symbols whose
+    history has gaps.
     """
     query = select(ohlcv_table).where(
         ohlcv_table.c.market == market,
@@ -465,7 +647,32 @@ def query_ohlcv(
         query = query.where(ohlcv_table.c.ts >= market_boundary(start, tz_name))
     if end is not None:
         query = query.where(ohlcv_table.c.ts <= market_boundary(end, tz_name))
-    query = query.order_by(ohlcv_table.c.symbol.asc(), ohlcv_table.c.ts.asc())
+
+    if lookback is not None:
+        if lookback < 1:
+            raise ValueError(f"lookback must be at least 1, got {lookback}.")
+        # Rank each symbol's bars newest-first inside the window the filters above
+        # already describe, then keep the first N. The ordering is re-applied
+        # outside the subquery because a window function does not order the result.
+        ranked = query.add_columns(
+            func.row_number()
+            .over(
+                partition_by=[
+                    ohlcv_table.c.market,
+                    ohlcv_table.c.symbol,
+                    ohlcv_table.c.interval,
+                ],
+                order_by=ohlcv_table.c.ts.desc(),
+            )
+            .label("rn")
+        ).subquery("ranked")
+        query = (
+            select(*[ranked.c[name] for name in OHLCV_COLUMNS])
+            .where(ranked.c.rn <= lookback)
+            .order_by(ranked.c.symbol.asc(), ranked.c.ts.asc())
+        )
+    else:
+        query = query.order_by(ohlcv_table.c.symbol.asc(), ohlcv_table.c.ts.asc())
 
     with engine.connect() as conn:
         result = conn.execute(query)

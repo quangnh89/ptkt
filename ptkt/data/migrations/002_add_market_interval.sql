@@ -1,5 +1,11 @@
 -- 002_add_market_interval.sql
 --
+-- ⭐ LEGACY-ONLY as of 2026-12-15. On a database created by `ptkt init-db` this file
+-- does nothing: init_db already builds ohlcv with this key -- it has to, because
+-- PostgreSQL requires the partition key inside every unique constraint and ohlcv is
+-- partitioned by interval -- so the pk_ohlcv guard below returns immediately. Kept
+-- for a database that came from the earlier project.
+--
 -- Widen the ohlcv primary key from (symbol, ts) to
 -- (market, symbol, interval, ts).
 --

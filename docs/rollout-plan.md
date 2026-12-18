@@ -64,37 +64,45 @@ Chi tiết lựa chọn cho #3 ở [§4, Phase 3](#phase-3--backtest-và-xếp-h
 
 **Chặn:** Phase 2 và mọi phase sau.
 
-**Vì sao:** 🔬 **MEASURED** 2026-12-10: `.env` tồn tại nhưng **rỗng**, `docker` ⛔ không có trên máy phát triển. ⇒ `init_db`, mọi hàm upsert và **cả ba file migration** chưa chạm một server PostgreSQL nào. Mọi câu lệnh do SQLAlchemy sinh đã được compile bằng dialect `postgresql`, nhưng việc đó ⛔ không kiểm được: cú pháp PL/pgSQL của các khối `DO $$`, tương tác với chunk đã nén, hay `remove_retention_policy` có tồn tại ở TimescaleDB 2.24 hay không.
+**Vì sao:** 🔬 **MEASURED** 2026-12-10, ⛔ **không đổi** khi kiểm lại 2026-12-15: `.env` tồn tại nhưng **rỗng**, `docker` ⛔ không có trên máy phát triển (và `make` cũng ⛔ không có). ⇒ `init_db`, mọi hàm upsert và **cả ba file migration** chưa chạm một server PostgreSQL nào. Mọi câu lệnh do SQLAlchemy sinh đã được compile bằng dialect `postgresql`, nhưng việc đó ⛔ không kiểm được: cú pháp PL/pgSQL của các khối `DO $$`, hay `CREATE TABLE … PARTITION OF` có chạy đúng không.
 
 **Mở cổng:** ⭐ Từ 2026-12-10 đã có artifact để chạy — thứ tự đầy đủ kèm tiêu chí từng bước ở [`deployment.md`](deployment.md) §2:
 
 ```bash
 make image            # build, VÀ tự kiểm 3 file .sql đã vào bản install
-make up               # TimescaleDB, đợi tới khi healthcheck xanh
+make up               # PostgreSQL 17 thuần, đợi tới khi healthcheck xanh
 make smoke            # image đọc được file migration của chính nó
-make init             # thứ DUY NHẤT tạo được bảng ohlcv
+make init             # thứ DUY NHẤT tạo được bảng ohlcv và hai partition của nó
+# ⭐ rồi kiểm partition bằng SQL — deployment.md §2 bước 4b
 make migrate          # đọc SQL trước (dry-run là mặc định)
 make migrate-apply    # tự chạy init-db trước, rồi 001 → 002 → 003
 make status
 make ingest           # phiên gần nhất
 make ingest           # chạy lại: upsert phải ⛔ KHÔNG nhân đôi số dòng
+make weekly           # ⭐ dựng interval='1W' từ 1D đã lưu
+make weekly           # chạy lại: cũng ⛔ KHÔNG được nhân đôi
 ```
 
-⚠️ Cái còn thiếu để mở cổng giờ ⛔ **không** phải code, mà là **một máy có Docker** và một `.env` đã điền (🔬 `.env` hiện **rỗng**). Lượt 2026-12-10 chuyển G1 từ *"chưa có artifact để thử"* sang *"có artifact, chờ một máy"* — ⛔ nó **không** mở cổng.
+⚠️ Cái còn thiếu để mở cổng giờ ⛔ **không** phải code, mà là **một máy có Docker** và một `.env` đã điền (🔬 `.env` hiện **rỗng**). Lượt 2026-12-10 chuyển G1 từ *"chưa có artifact để thử"* sang *"có artifact, chờ một máy"* — ⛔ nó **không** mở cổng, và lượt 2026-12-15 cũng ⛔ không.
+
+⭐ **Một may mắn, ghi lại vì nó sẽ ⛔ không lặp lại:** PostgreSQL ⛔ **không có** `ALTER TABLE … PARTITION BY`, nên chuyển một `ohlcv` đã tồn tại sang partitioned đòi dump-and-reload. Nhưng 🔬 **G1 chưa từng mở** ⇒ ⛔ không có `ohlcv` nào tồn tại ở bất cứ đâu ⇒ đổi schema ngày 2026-12-15 là **miễn phí**. ❗Sau khi G1 mở, mọi thay đổi schema kiểu này đều **đắt**.
 
 **Xong khi** — mọi dòng dưới đây đã quan sát được, ⛔ không phải suy ra:
 
 | Phép kiểm | Mong đợi |
 |---|---|
-| `ptkt init-db` | `ohlcv is a hypertable: yes`, `retention policies: none` |
+| `ptkt init-db` | `ohlcv partitions: ohlcv_1d, ohlcv_1w`, `retention policies: none` |
+| ⭐ `pg_inherits` của `ohlcv` | Đúng **hai** partition, ⛔ **không** có DEFAULT partition ([`deployment.md`](deployment.md) §2 bước 4b) |
 | `ptkt migrate --apply` trên DB trắng | 3 file **applied**, ⛔ không file nào lỗi vì "relation does not exist" |
 | `ptkt db-status` | `min(ts)`/`max(ts)`/`count(*)` in ra được |
 | `ptkt ingest vn` hai lần liên tiếp | `count(*)` ⛔ không đổi lần thứ hai |
 | `ptkt ingest vn` rồi `ptkt backfill vn --start <cũ>` | `symbol_meta.last_seen` ⛔ **không đi lùi** (đây là lỗi `GREATEST` đã sửa 2026-12-10, nhưng chỉ DB thật chứng minh được) |
-| Ingest lại một đoạn **đã nén** | ⚠️ Chưa biết có chạy không. `init_db` đặt `compress_after => 365 days` (thay cho `1 day` của project cũ) chính vì lý do này |
+| ⭐ `ptkt resample-weekly vn` hai lần liên tiếp | Số dòng `ohlcv_1w` ⛔ không đổi lần thứ hai, **và** một tuần đã kết thúc có `partial = false` |
+| ⭐ Ghi một `interval` lạ | INSERT **fail** với `no partition of relation "ohlcv" found for row` — ⭐ thất bại **ồn ào** là hành vi mong muốn |
 | `make image` | In `migration files: 3 in the source tree, 3 in the installed package` — ⭐ phép kiểm cho lỗi đóng gói đã sửa 2026-12-10 |
 | `make smoke` | `ptkt migrate` **trong container** liệt kê được cả ba file `.sql` |
 | `make up` | healthcheck của `db` chuyển `healthy`; `depends_on.condition` thật sự chờ nó |
+| ⭐ `EXPLAIN (ANALYZE, BUFFERS)` cho `lookback` | `Index Scan Backward` chứ ⛔ không `Seq Scan` — ⚠️ nếu `Seq Scan` thì đổi sang `LATERAL` ([`server-sizing.md`](server-sizing.md) §8) |
 
 ⇒ Mở được G1 là trả lời xong **6 trong các điểm "chưa xác minh"** của session log 2026-12-09, **cộng** toàn bộ phần ⚠️ UNVERIFIED của `deploy/` và những con số PostgreSQL ở [`server-sizing.md`](server-sizing.md) §8.
 
@@ -157,10 +165,22 @@ Thứ tự có hai chỗ **cố ý** khác với trực giác:
 | `stage.py` — 4 giai đoạn thị trường | `methodology-mapping.md` §2.4 |
 | `structure.py` — cấu trúc chuẩn bị, Sakata | §2.5 |
 | 3 gate sân chơi, tính trên **nến gần nhất** | ❗Gate vốn hoá ⛔ **chưa có nguồn**: 🔬 CafeF chỉ có 7 cột. Xem Phase 9 |
-| `ptkt scan` | |
-| **Quyết định:** nến tuần `1W` ghi vào DB thế nào | ✅ **REPO** `sessions`/`partial` ⛔ không nằm trong `db.OHLCV_COLUMNS` ⇒ nến tuần dở dang ghi vào DB sẽ ⛔ không phân biệt được với nến tuần đủ. Hai lựa chọn: thêm cột, hoặc chỉ ghi `keep_partial=False`. ⛔ Hiện ⛔ không có lệnh nào ghi `1W` |
+| `ptkt scan` | ⭐ **Phải truyền `lookback=cfg.gates.min_bars_daily`** — xem khối "đọc nông / lưu sâu" bên dưới |
+| ✅ **Đã quyết 2026-12-15:** nến tuần `1W` ghi vào DB thế nào | ✅ **REPO** `ohlcv` có thêm hai cột `sessions` (`SmallInteger`) và `partial` (`Boolean`), và được **LIST partition theo `interval`** ⇒ `ohlcv_1d` và `ohlcv_1w` là hai bảng vật lý. Lệnh `ptkt resample-weekly` ghi `1W`. ❗`upsert_ohlcv` đưa cả hai cột vào **cả** `VALUES` lẫn `DO UPDATE SET`, nếu ⛔ không thì một tuần đã kết thúc sẽ giữ `partial=true` vĩnh viễn |
 
-**Xong khi:** `ptkt scan` ra bảng theo loại tín hiệu trên dữ liệu thật; **G2 xanh**.
+#### ⭐ Quyết định "đọc nông / lưu sâu" — việc **còn phải nối** trong Phase 2
+
+Ngày **2026-12-15**, `query_ohlcv` nhận thêm tham số `lookback: int | None` = "N nến gần nhất **mỗi mã**", cài bằng `row_number() OVER (PARTITION BY market, symbol, interval ORDER BY ts DESC)`.
+
+| Lệnh | `lookback` | Vì sao |
+|---|---|---|
+| `scan` | ⭐ `cfg.gates.min_bars_daily` (= 250), ⛔ **không hardcode** | 🔬 Đọc đủ lịch sử tốn **482,5 MB** đỉnh RSS; 250 nến tốn ⚠️ ~150 MB |
+| `backtest` | ⛔ **không truyền** | Cần đủ lịch sử theo định nghĩa |
+| `analyze` | ⛔ **không truyền** | Một mã, ⛔ không tốn RAM đáng kể |
+
+❗**Trạng thái thật, 2026-12-15:** `lookback` ✅ **đã có trong `query_ohlcv` và có test**, nhưng ⛔ **chưa được truyền ở đâu cả** — vì `ptkt scan` vẫn `_not_implemented` (exit 2). ⇒ Nối nó vào là **việc của Phase 2**, và nó nằm trong danh sách "xong khi" bên dưới. ⛔ Đừng coi con số ~150 MB ở [`server-sizing.md`](server-sizing.md) §2.1 là hành vi hiện tại — nó là **năng lực**.
+
+**Xong khi:** `ptkt scan` ra bảng theo loại tín hiệu trên dữ liệu thật, **và** nó gọi `query_ohlcv(..., lookback=cfg.gates.min_bars_daily)` với một test ghim rằng con số đến từ config chứ ⛔ không phải hằng số; **G2 xanh**.
 
 ### Phase 3 — backtest và xếp hạng
 
@@ -282,6 +302,7 @@ Hai tài liệu riêng trả lời hai câu hỏi khác nhau, và file này ⛔ 
 | Câu hỏi | File |
 |---|---|
 | **Mua server nào?** RAM/CPU/đĩa bao nhiêu, cài gì lên host, tune PostgreSQL thế nào | [`server-sizing.md`](server-sizing.md) |
+| ⭐ **Tốn bao nhiêu tiền?** Dự toán bằng đồng, nhà cung cấp cụ thể, cái gì phải hỏi trước khi đặt | [`server-sizing.md`](server-sizing.md) **§10** |
 | **Chạy lệnh nào, theo thứ tự nào?** Fail thì gỡ ra sao, backup/restore, nâng cấp | [`deployment.md`](deployment.md) |
 
 Artifact đã có trên đĩa (✅ **REPO**, 2026-12-10), ⚠️ **UNVERIFIED** — ⛔ chưa từng được build hay chạy:
@@ -290,17 +311,17 @@ Artifact đã có trên đĩa (✅ **REPO**, 2026-12-10), ⚠️ **UNVERIFIED** 
 |---|---|
 | `.dockerignore` | ⭐ **Lý do số một là bảo mật, ⛔ không phải cỡ**: `.gitignore` ⛔ không áp dụng cho build context của Docker, nên nếu thiếu file này thì hai file credential trong `materials/` đi thẳng vào một layer của image |
 | `deploy/Dockerfile` | multi-stage, `python:3.11-slim` (⛔ **không** alpine), **non-root**, `ENTRYPOINT ["ptkt"]`, cài `tzdata` vì `ZoneInfo("Asia/Ho_Chi_Minh")` cần nó, **và tự kiểm số file `.sql` đã được đóng gói** |
-| `deploy/docker-compose.yml` | `timescale/timescaledb:2.24.0-pg17` + `ptkt`; `depends_on.condition: service_healthy`; named volume; **⛔ không publish 5432**; `TZ=UTC`; giới hạn log; `mem_limit` trên app nhưng ⛔ không trên DB; `profiles: ["prod"]` cho `bot`/`scheduler` |
+| `deploy/docker-compose.yml` | ⭐ **`postgres:17-alpine`** (từ 2026-12-15, ⛔ không còn TimescaleDB) + `ptkt`; `depends_on.condition: service_healthy`; named volume; **⛔ không publish 5432**; `TZ=UTC`; giới hạn log; `mem_limit` trên app nhưng ⛔ không trên DB; `profiles: ["prod"]` cho `bot`/`scheduler` |
 | `deploy/systemd/` | `ptkt.service` (boot) + `ptkt-backup.service`/`.timer`. ⛔ **Không** có timer `ingest` — xem §5.1 |
 | `deploy/backup.sh`, `Makefile` | `pg_dump` giữ 7 bản; `make` che đi `-f deploy/docker-compose.yml` |
 
-Ba quyết định của file này vẫn đứng, và giờ chúng được **ghim bằng test** (`tests/test_deploy.py`, 32 phép kiểm — vì ⛔ không build được image, test trên văn bản artifact là lớp bảo vệ duy nhất):
+Ba quyết định của file này vẫn đứng, và giờ chúng được **ghim bằng test** (🔬 `tests/test_deploy.py`, **34** phép kiểm tính ngày 2026-12-15 — vì ⛔ không build được image, test trên văn bản artifact là lớp bảo vệ duy nhất):
 
 | Quyết định | Ghim ở đâu |
 |---|---|
 | `TZ=UTC` trong container; mọi mốc phiên đi qua `LOCAL_TZ` | `test_containers_run_in_utc` |
 | ⛔ Không bake secret vào image; `.env` chmod 600 đến lúc **chạy** | `test_no_env_file_is_copied_into_the_image`, `test_the_compose_file_holds_no_secret_values` |
-| `pg_dump` **bắt buộc trước mỗi migration** trên DB có dữ liệu thật | `deployment.md` §4, và `server-sizing.md` §4 thêm luật "trống ≥ 3× cỡ hypertable" |
+| `pg_dump` **bắt buộc trước mỗi migration** trên DB có dữ liệu thật | `deployment.md` §4, và `server-sizing.md` §4 thêm luật "trống ≥ 3× cỡ bảng" |
 
 ❗**Một lỗi thật được tìm ra khi làm việc này** (🔬 **MEASURED** 2026-12-10): `pyproject.toml` ⛔ không khai `package-data`, nên `setuptools build_py` đóng gói **0 / 3** file migration `.sql`. ⇒ `ptkt migrate` **raise** trong bất kỳ image build bằng `pip install .`. Vô hình trên máy dev vì máy dev dùng `pip install -e .`. Đã sửa; 🔬 đo lại: **0 → 3**.
 
@@ -334,5 +355,6 @@ Danh sách này cố ý ⛔ **không** gồm rủi ro làm chậm tiến độ �
 
 | Ngày | Thay đổi |
 |---|---|
+| 2026-12-15 | Trả lời câu hỏi "PostgreSQL có nặng không": ⛔ **không đổi engine** (lý do là kiến trúc, ⛔ không phải dung lượng), nhưng hạ tune, bỏ TimescaleDB khỏi đường mặc định, **LIST partition `ohlcv` theo `interval`**, và thêm `query_ohlcv(lookback=…)`. ⭐ G1 nhận thêm bốn phép kiểm (partition, `resample-weekly` idempotent, interval lạ phải fail ồn ào, `EXPLAIN`) và ghi lại lý do **đổi schema lúc này là miễn phí**. Phase 2 nhận quyết định "đọc nông / lưu sâu" — ❗nhưng `lookback` ⛔ **chưa được nối vào `scan`**, vì `scan` vẫn exit 2. Chi tiết: `../memory/sessions/20261215-1113-read-shallow-store-deep.md` |
 | 2026-12-10 | Bổ sung theo yêu cầu của người dùng: §5.2 ⛔ **thôi nhân bản** phần hạ tầng, chuyển thành con trỏ tới hai file mới [`server-sizing.md`](server-sizing.md) (mua gì, cài gì, bao nhiêu RAM/CPU) và [`deployment.md`](deployment.md) (runbook). Artifact Docker thật đã có ở `deploy/` + `.dockerignore` + `Makefile`, ⚠️ UNVERIFIED. G1 và Phase 8 được cập nhật cho đúng trạng thái mới. Một lỗi đóng gói thật được tìm ra và sửa: 🔬 **0 / 3** file migration `.sql` từng ⛔ không được đóng gói vào bản install |
 | 2026-12-10 | Tạo file. Thay vai trò kế hoạch 11 mục từng nằm **ngoài** repo (`C:\Users\quangnh14\.claude\plans\`) — ⚠️ file đó ⛔ không survive một bản clone, nên nó ⛔ không còn là nguồn chân lý. Nội dung được cập nhật ở ba chỗ so với bản cũ: Phase 1 đánh ✅ xong nhưng **chưa chạm DB thật** ⇒ thêm cổng **G1**; Phase 3 ghi thẳng giới hạn ~5 năm và ba lựa chọn; Phase 2 nhận thêm quyết định về nến tuần `1W` |

@@ -54,11 +54,27 @@ x-ptkt-common: &ptkt-common
 
 services:
   db:
-    # Pinned tag, ⛔ never `latest`: the schema and the migration guards were
-    # written against this version, and `remove_retention_policy` /
-    # `decompress_chunk` behaviour is what migrations 001 and 002 depend on.
-    # Same version the earlier project runs.
-    image: timescale/timescaledb:2.24.0-pg17
+    # ⭐ Plain PostgreSQL, ⛔ not timescale/timescaledb.
+    #
+    # `ohlcv` is partitioned by interval (ptkt/data/db.py), and a TimescaleDB
+    # hypertable is itself a time partitioning, so the two cannot be combined.
+    # Nothing was given up: measured 2026-12-10, the whole market over five years is
+    # 1,617,980 rows -- about 300 MB -- growing roughly 318,500 rows a year. Chunking
+    # starts to matter near a hundred million rows and columnar compression matters
+    # when disk is scarce, neither of which is true here, while Timescale added a
+    # failure mode (migration 002 refuses to run against compressed chunks) and an
+    # open question (re-ingesting corrected history into a compressed chunk). No
+    # query in this project uses Timescale-only SQL -- no time_bucket, no continuous
+    # aggregate; the weekly frame is resampled in pandas.
+    #
+    # ⭐ alpine is fine *here*: PostgreSQL is C, and the musl build is official and
+    # supported. The "⛔ never alpine" rule in memory/MEMORY.md is about the *Python*
+    # image, where pandas and numpy have no musl wheels and would be compiled from
+    # source. ⛔ Do not apply that rule to this line.
+    #
+    # Pinned tag, ⛔ never `latest`: a major-version change cannot read an existing
+    # data directory, so the container would simply refuse to start.
+    image: postgres:17-alpine
     restart: unless-stopped
     environment:
       TZ: UTC
@@ -86,22 +102,36 @@ services:
       # materials/kt06/screener/db/docker-compose.yml walked into -- its
       # `# chown -R 5050:5050 database/pgadmin` comment is the scar.
       - pgdata:/var/lib/postgresql/data
-    # Tuning for a 4 GB VPS. Values and reasoning: docs/server-sizing.md §A5.
-    # For 8 GB raise shared_buffers to 2GB, effective_cache_size to 5GB,
-    # work_mem to 32MB, maintenance_work_mem to 512MB, max_wal_size to 2GB and
-    # timescaledb.max_background_workers to 8.
-    # Set here rather than in a mounted postgresql.conf so the values are
-    # visible in a committed file and there is no file ownership to get wrong.
+    # Tuning for a 4 GB VPS. Values and reasoning: docs/server-sizing.md §5.
+    #
+    # ⭐ shared_buffers is deliberately 256MB, not the 1GB an earlier revision used.
+    # It is a real shared-memory allocation, so that one line was most of the ~1.3 GB
+    # this service was budgeted at -- and the budget, not PostgreSQL, was what made
+    # the database look heavy. The whole table is ~300 MB, so it stays in the host's
+    # page cache regardless; 256MB of dedicated buffers is ample and leaves the RAM
+    # for the OS to cache with.
+    #
+    # max_connections stays at 25 and ⛔ must not be lowered to match the small
+    # number of processes: SQLAlchemy pools connections per process. See POOL_SIZE in
+    # ptkt/data/db.py -- 3 processes x 5 = 15 -- and the inequality test in
+    # tests/test_deploy.py. Lowering this without lowering that gives
+    # `FATAL: sorry, too many clients already` under load, not at startup.
+    #
+    # ⛔ No timescaledb.* parameters: they do not exist on a stock PostgreSQL and the
+    # server refuses to start when given an unknown parameter.
+    #
+    # Set here rather than in a mounted postgresql.conf so the values are visible in
+    # a committed file and there is no file ownership to get wrong.
     command:
       - postgres
       - -c
-      - shared_buffers=1GB
+      - shared_buffers=256MB
       - -c
-      - effective_cache_size=2GB
+      - effective_cache_size=1GB
       - -c
-      - work_mem=16MB
+      - work_mem=8MB
       - -c
-      - maintenance_work_mem=256MB
+      - maintenance_work_mem=128MB
       - -c
       - max_connections=25
       - -c
@@ -112,8 +142,6 @@ services:
       - max_worker_processes=4
       - -c
       - max_parallel_workers=2
-      - -c
-      - timescaledb.max_background_workers=4
       - -c
       - timezone=UTC
     healthcheck:

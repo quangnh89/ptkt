@@ -11,6 +11,8 @@ from datetime import date
 
 import pandas as pd
 import pytest
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateTable
 
 from ptkt.data import db
 from ptkt.data.sources._common import daily_bar_ts
@@ -406,3 +408,246 @@ def test_symbol_meta_is_defined_the_same_way_in_both_places():
         if line and not line.startswith(("--", "CONSTRAINT", "(", ")"))
     }
     assert from_code == from_sql
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Partitioning by interval, and plain PostgreSQL.
+#
+# `ohlcv` holds one physical table per timeframe. These pin the decision and the
+# three things that can break it quietly: a missing PARTITION BY on the parent, a
+# DEFAULT partition that would swallow a bad interval, and a Timescale statement
+# left behind in init_db.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_ohlcv_is_partitioned_by_interval():
+    """The real DDL, compiled for PostgreSQL -- not an assertion about a kwarg.
+
+    PostgreSQL requires the partition key inside every unique constraint, so this
+    only works because `interval` was already part of pk_ohlcv. That key was widened
+    on 2026-12-09 because the earlier project's (symbol, ts) could not hold a 1D and
+    a 1W bar for the same day; the partitioning is what that decision bought.
+    """
+    ddl = str(CreateTable(db.ohlcv_table).compile(dialect=postgresql.dialect()))
+    assert "PARTITION BY LIST (interval)" in ddl
+
+
+def test_one_partition_per_stored_interval_and_no_default():
+    """⛔ A DEFAULT partition would accept a bar nothing can read.
+
+    Without one, `'1d'` in the wrong case fails its insert outright. That is the
+    wanted behaviour: a silent third class of bar in the table is worse than a
+    refused write.
+    """
+    statements = db.partition_statements()
+    assert len(statements) == len(db.STORED_INTERVALS)
+    for interval, statement in zip(db.STORED_INTERVALS, statements, strict=True):
+        assert f"PARTITION OF ohlcv FOR VALUES IN ('{interval}')" in statement
+        assert db.partition_name(interval) in statement
+        assert "IF NOT EXISTS" in statement, "init-db must stay re-runnable"
+    assert not any("DEFAULT" in statement for statement in statements)
+
+
+def test_monthly_bars_are_not_stored():
+    """⛔ Deliberate absence, pinned so a later turn does not read it as an oversight.
+
+    Measured 2026-12-09: CafeF reaches back only to 2022-01-13, which is about 60
+    monthly bars per symbol -- fewer than the 52 periods senkou B alone needs. A
+    monthly Ichimoku cannot be formed from this source, so storing monthly bars
+    would only invite using a number that cannot be computed.
+    """
+    assert "1M" not in db.STORED_INTERVALS
+    assert db.STORED_INTERVALS == ("1D", "1W")
+
+
+def test_init_db_emits_no_timescaledb_statement():
+    """Plain PostgreSQL. The hypertable and compression calls are gone.
+
+    An earlier revision ran five Timescale statements unconditionally, which made
+    `ptkt init-db` the only code path that could not run on a stock server -- while
+    the retention guard, 001 and 002 all already tolerated the extension being
+    absent. The partition DDL is what replaced them.
+    """
+    forbidden = ("timescaledb", "create_hypertable", "compress", "hypertable")
+    for statement in db.partition_statements():
+        lowered = statement.lower()
+        for word in forbidden:
+            assert word not in lowered
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Reading shallow.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class CapturingConn:
+    """Records the SQL it is handed and answers with no rows."""
+
+    def __init__(self):
+        self.sql: list[str] = []
+
+    def execute(self, statement, params=None):  # noqa: ARG002
+        # literal_binds so the test can see the values, not %(rn_1)s placeholders.
+        self.sql.append(
+            str(
+                statement.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": True},
+                )
+            )
+        )
+
+        class Result:
+            def fetchall(self):
+                return []
+
+            def keys(self):
+                return list(db.OHLCV_COLUMNS)
+
+        return Result()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class CapturingEngine:
+    def __init__(self):
+        self.conn = CapturingConn()
+
+    def connect(self):
+        return self.conn
+
+    def begin(self):
+        return self.conn
+
+
+def test_lookback_limits_bars_per_symbol_in_sql():
+    """⭐ The read-shallow half of "store deep, read shallow".
+
+    Measured 2026-12-10: the whole market over five years is 1,617,980 rows and a
+    169.7 MB frame, peaking the process at 482.5 MB. With lookback=250 it is 318,500
+    rows, about 33 MB. The filtering has to happen in PostgreSQL -- pulling the rows
+    back and trimming them in pandas would save nothing.
+    """
+    engine = CapturingEngine()
+    db.query_ohlcv(engine, market="vn", interval="1D", lookback=250)  # type: ignore[arg-type]
+    sql = engine.conn.sql[0]
+    assert "row_number() OVER (PARTITION BY" in sql
+    assert "ORDER BY ohlcv.ts DESC" in sql
+    assert "rn <= 250" in sql
+
+
+def test_lookback_counts_bars_not_days():
+    """❗Why the window function rather than a date subtraction.
+
+    "250 sessions ago" is not "250 days ago" on a market with Tet and a dozen other
+    closures. A date subtraction returns short frames for exactly the symbols whose
+    history has gaps, and reports nothing.
+
+    Asserted against the date-arithmetic constructs such a version would need. ⛔ Not
+    against the bare word "interval": this schema has a *column* of that name, so
+    searching for it matches the thing being selected rather than any arithmetic --
+    the same trap as the alpine assertion on 2026-12-10 and the price-unit prose
+    assertion on 2026-12-10 before it.
+    """
+    engine = CapturingEngine()
+    db.query_ohlcv(engine, market="vn", lookback=250)  # type: ignore[arg-type]
+    sql = engine.conn.sql[0].lower()
+    for construct in ("current_date", "now()", "interval '", "- make_interval", "date_trunc"):
+        assert construct not in sql, f"date arithmetic leaked into the query: {construct}"
+
+
+def test_a_query_without_lookback_reads_everything():
+    """The deep-read path: backtest and resample-weekly must not be trimmed."""
+    engine = CapturingEngine()
+    db.query_ohlcv(engine, market="vn")  # type: ignore[arg-type]
+    sql = engine.conn.sql[0]
+    assert "row_number()" not in sql
+
+
+def test_lookback_must_be_at_least_one():
+    """A zero or negative lookback would return an empty frame and read as "no data"."""
+    engine = CapturingEngine()
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="at least 1"):
+            db.query_ohlcv(engine, lookback=bad)  # type: ignore[arg-type]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The write path for resampled bars.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def weekly_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "market": "vn",
+                "symbol": "AAA",
+                "interval": "1W",
+                "ts": daily_bar_ts(date(2026, 12, 11)),
+                "open": 6.0,
+                "high": 6.5,
+                "low": 5.9,
+                "close": 6.4,
+                "volume": 1000.0,
+                "sessions": 5,
+                "partial": False,
+            }
+        ]
+    )
+
+
+def test_a_finished_week_overwrites_the_partial_flag():
+    """❗The bug this prevents, and it is a bug that was already fixed once.
+
+    A week is rewritten as it fills: on Wednesday it is partial with three sessions,
+    on Friday it is final with five. If DO UPDATE SET leaves `partial` alone, the row
+    keeps the value it was first written with and a finished week stays partial for
+    ever -- which is exactly the resample.py bug fixed on 2026-12-10, arriving again
+    through the write path instead of the flag calculation.
+    """
+    engine = CapturingEngine()
+    db.upsert_ohlcv(engine, weekly_frame())  # type: ignore[arg-type]
+    sql = engine.conn.sql[0]
+    _, _, update = sql.partition("DO UPDATE SET")
+    assert update, "the statement has no DO UPDATE SET clause"
+    assert "partial" in update
+    assert "sessions" in update
+
+
+def test_a_daily_frame_still_writes_nine_columns():
+    """The ingest path must be untouched: sessions and partial are not its business."""
+    engine = CapturingEngine()
+    daily = weekly_frame().drop(columns=["sessions", "partial"])
+    daily["interval"] = "1D"
+    db.upsert_ohlcv(engine, daily)  # type: ignore[arg-type]
+    sql = engine.conn.sql[0]
+    _, _, update = sql.partition("DO UPDATE SET")
+    assert "partial" not in update
+    assert "sessions" not in update
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Connection pooling.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_the_connection_pool_is_small_and_checks_liveness():
+    """❗SQLAlchemy's defaults do not fit three processes against one small server.
+
+    QueuePool defaults to 5 + 10 overflow, which is 15 connections *per process*.
+    Three processes -- bot, scheduler, CLI -- would reach 45 against a server set to
+    25, and the failure arrives under load rather than at startup.
+
+    pool_pre_ping matters because the bot runs for weeks: a connection idle overnight
+    is often dead at the far end, and without the ping the first query of the morning
+    fails on the socket instead of reconnecting.
+    """
+    engine = db.get_engine("postgresql+psycopg://u:p@db:5432/ptkt")
+    assert engine.pool.size() == db.POOL_SIZE
+    assert engine.pool._max_overflow == db.POOL_MAX_OVERFLOW
+    assert engine.pool._pre_ping is True

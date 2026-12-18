@@ -524,9 +524,15 @@ def _print_init_report(report) -> None:
     table.add_column("Measure")
     table.add_column("Value", overflow="fold")
     table.add_row("tables present", f"{len(report.tables)}: {', '.join(report.tables)}")
+    # ⭐ Name the partitions rather than asserting a boolean. Someone running this
+    # has to be able to see which timeframes their database can actually store: a
+    # bar whose interval has no partition is refused by PostgreSQL, so a missing
+    # name here is the explanation for an insert that fails later.
     table.add_row(
-        "ohlcv is a hypertable",
-        "[green]yes[/]" if report.ohlcv_is_hypertable else "[red]no[/]",
+        "ohlcv partitions",
+        f"[green]{', '.join(report.partitions)}[/]"
+        if report.partitions
+        else "[red]none -- ohlcv cannot accept any bar[/]",
     )
     table.add_row(
         "retention policies",
@@ -541,19 +547,27 @@ def init_db_command(
 ) -> None:
     """Create the schema on a fresh database. Safe to re-run.
 
-    ⭐ This is the only command that can create the `ohlcv` hypertable. The migration
-    files cannot: 001 and 002 only alter a table that already exists, and 003 creates
-    the nine supporting tables but not `ohlcv`. So this is the first command to run
-    against a new database, before `ptkt migrate --apply`.
+    ⭐ This is the only command that can create `ohlcv` and its per-interval
+    partitions. The migration files cannot: 001 and 002 only alter a table that
+    already exists, and 003 creates the nine supporting tables but not `ohlcv`. So
+    this is the first command to run against a new database, before
+    `ptkt migrate --apply`.
 
-    It creates nothing destructive and attaches no retention policy; it also detaches
-    one if it finds it.
+    Plain PostgreSQL: `ohlcv` is partitioned by interval, one physical table per
+    timeframe. It creates nothing destructive and attaches no retention policy; it
+    also detaches one if it finds the TimescaleDB extension and a policy on it.
     """
     cfg = _load_config(env_file)
     engine = _engine_or_exit(cfg)
-    from ptkt.data.db import init_db
+    from ptkt.data.db import UnpartitionedOhlcv, init_db
 
-    report = init_db(engine)
+    try:
+        report = init_db(engine)
+    except UnpartitionedOhlcv as exc:
+        # Reported as an instruction, not a traceback: the operator has to choose
+        # between a fresh database and a dump-and-reload, and only they can.
+        err_console.print(f"[red]{exc}[/]")
+        raise typer.Exit(code=1) from exc
     _print_init_report(report)
     if report.retention:
         err_console.print(
@@ -695,6 +709,65 @@ def db_status(
             f"[yellow]No symbol has the {cfg.gates.min_bars_daily} bars the KT07 gate "
             "requires. Backfill before scanning.[/]"
         )
+
+
+@app.command("resample-weekly")
+def resample_weekly(
+    market: Annotated[str, typer.Option("--market", help="Market to resample.")] = "vn",
+    keep_partial: Annotated[
+        bool,
+        typer.Option(
+            "--keep-partial/--no-keep-partial",
+            help="Write the in-progress week too. Scanning wants it; a backtest does not.",
+        ),
+    ] = True,
+    env_file: Annotated[str | None, typer.Option("--env-file", help="Path to a .env file.")] = None,
+) -> None:
+    """Rebuild the weekly bars (`interval='1W'`) from the stored daily bars.
+
+    KT06 screens on the weekly frame and enters on the daily one, so both have to
+    exist. `ohlcv` stores them in separate partitions (`ohlcv_1d`, `ohlcv_1w`).
+
+    Explicit and re-runnable rather than automatic. ⛔ It is deliberately **not**
+    attached to `ingest`: deciding how far back a single new session has to re-read
+    to rebuild the week it falls in is a Phase 2 question, and guessing it now would
+    bake in a rule nobody has checked. Run this after an ingest or a backfill.
+
+    `--no-keep-partial` drops the week that is still filling, which is what a
+    backtest wants: an in-progress week has fewer sessions than it will end with, and
+    treating it as finished is a look-ahead.
+    """
+    cfg = _load_config(env_file)
+    engine = _engine_or_exit(cfg)
+    from ptkt.data.db import query_ohlcv, upsert_ohlcv
+    from ptkt.data.resample import to_weekly
+
+    _retention_or_exit(engine, what="rebuild weekly bars")
+
+    # Full history on purpose: this is the deep-read path, the opposite of `scan`.
+    # A week is built from its own sessions, so a short read would silently produce
+    # weeks that are missing days.
+    daily = query_ohlcv(engine, market=market, interval="1D")
+    if daily.empty:
+        err_console.print(
+            f"[yellow]No daily bars stored for market {market!r}. "
+            "Run `ptkt ingest` or `ptkt backfill` first.[/]"
+        )
+        raise typer.Exit(code=1)
+
+    weekly = to_weekly(daily, keep_partial=keep_partial)
+    written = upsert_ohlcv(engine, weekly)
+
+    table = Table(title="Weekly resample", title_justify="left")
+    table.add_column("Measure")
+    table.add_column("Value")
+    table.add_row("daily bars read", str(len(daily)))
+    table.add_row("symbols", str(daily["symbol"].nunique()))
+    table.add_row("weekly bars written", str(written))
+    if "partial" in weekly.columns and not weekly.empty:
+        table.add_row("of which still partial", str(int(weekly["partial"].sum())))
+    console.print(table)
+    console.print("[green]Weekly bars rebuilt.[/]")
 
 
 @app.command()

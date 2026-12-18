@@ -9,6 +9,10 @@
 # every recipe line below starts with a tab (pinned by tests/test_deploy.py).
 # Whether this file drives them correctly is unobserved.
 #
+# `make up` now starts plain PostgreSQL (postgres:17-alpine), not TimescaleDB:
+# ohlcv is partitioned by interval and a hypertable cannot sit on a partitioned
+# table. docs/server-sizing.md §5 has the reasoning and the numbers.
+#
 # Running the docker targets is gate G1 (docs/rollout-plan.md §2); the order to
 # run them in is docs/deployment.md.
 #
@@ -25,7 +29,7 @@ RUN     := $(COMPOSE) --profile cli run --rm ptkt
 PY := $(if $(wildcard .venv/Scripts/python.exe),.venv/Scripts/python.exe,$(if $(wildcard .venv/bin/python),.venv/bin/python,python))
 
 .DEFAULT_GOAL := help
-.PHONY: help image up down ps logs init migrate migrate-apply status ingest probe shell backup smoke test lint
+.PHONY: help image up down ps logs init migrate migrate-apply status ingest weekly probe shell backup smoke test lint
 
 help:  ## Show this list
 	@echo "ptkt targets:"
@@ -43,6 +47,7 @@ help:  ## Show this list
 	@echo "    make migrate-apply   Apply migrations -- run 'make backup' first"
 	@echo "    make status          ptkt db-status"
 	@echo "    make ingest          Ingest the latest session"
+	@echo "    make weekly          Rebuild the 1W bars from the stored 1D bars"
 	@echo ""
 	@echo "  Operations:"
 	@echo "    make probe DATE=...  Probe CafeF without touching the database"
@@ -107,6 +112,9 @@ status:  ## Row counts, hypertable state, retention policies
 
 ingest:  ## Ingest the most recent session
 	$(RUN) ingest vn
+
+weekly:  ## Rebuild interval='1W' from the stored daily bars. Run after ingest/backfill.
+	$(RUN) resample-weekly
 
 probe:  ## Fetch a session from CafeF and report on it. Needs DATE=YYYY-MM-DD.
 	@test -n "$(DATE)" || { echo "usage: make probe DATE=2026-12-09"; exit 1; }

@@ -181,3 +181,51 @@ def test_empty_input_gives_empty_output():
         columns=["market", "symbol", "interval", "ts", "open", "high", "low", "close", "volume"]
     )
     assert to_weekly(empty).empty
+
+
+def test_a_weekly_frame_is_writable_without_reshaping():
+    """⭐ The seam between resample.py and db.py, asserted from both sides.
+
+    `to_weekly` has existed since 2026-12-09, but nothing wrote its output until
+    `ohlcv` gained `sessions` and `partial` on 2026-12-15. The two modules agree on a
+    column set only by convention, and a rename on either side would surface as a
+    runtime error during `ptkt resample-weekly` rather than here.
+    """
+    from ptkt.data import db
+
+    weekly = to_weekly(
+        daily(
+            [
+                (date(2026, 12, 7), 6.0, 6.2, 5.9, 6.1, 100.0),
+                (date(2026, 12, 8), 6.1, 6.4, 6.0, 6.3, 120.0),
+                (date(2026, 12, 11), 6.3, 6.6, 6.2, 6.5, 150.0),
+            ]
+        )
+    )
+    assert not weekly.empty
+
+    # Every column db.upsert_ohlcv requires, and nothing it would have to invent.
+    for column in db.OHLCV_COLUMNS:
+        assert column in weekly.columns, f"to_weekly does not produce {column!r}"
+    for column in db.OHLCV_RESAMPLE_COLUMNS:
+        assert column in weekly.columns, f"to_weekly does not produce {column!r}"
+
+    # And the records actually build, with the numpy scalars cast for the driver.
+    records = db._records(weekly)
+    assert isinstance(records[0]["sessions"], int)
+    assert isinstance(records[0]["partial"], bool)
+
+
+def test_every_resampled_interval_has_somewhere_to_be_stored():
+    """A bar whose interval has no partition is refused by PostgreSQL outright.
+
+    `ohlcv` has no DEFAULT partition on purpose, so `to_weekly` writing an interval
+    that `db.STORED_INTERVALS` does not list would fail every insert. Cheap to pin,
+    and it is the kind of mismatch a rename introduces.
+    """
+    from ptkt.data import db
+
+    weekly = to_weekly(
+        daily([(date(2026, 12, 7), 6.0, 6.2, 5.9, 6.1, 100.0)])
+    )
+    assert set(weekly["interval"]) <= set(db.STORED_INTERVALS)
